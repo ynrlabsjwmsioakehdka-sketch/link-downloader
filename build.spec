@@ -2,6 +2,9 @@
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 hiddenimports = collect_submodules('yt_dlp_ejs') + ['curl_cffi']
+# 万象素材台：ms_vendor 里的六大平台适配器是按需 import 的，PyInstaller 静态分析看不到，必须显式收集；
+# app/material_studio 同理（Router Hook 用 try/except 动态导入）。
+hiddenimports += collect_submodules('ms_vendor') + collect_submodules('app.material_studio')
 # app/fonts：界面英文字体 VDSans / VDSerif（Hanken Grotesk、Source Serif 4 子集，OFL 授权）；界面图标用 QtSvg 渲染
 datas = [('app/icon.ico', 'app'), ('app/fonts', 'app/fonts')] + collect_data_files('yt_dlp_ejs')
 # 记下自带的 yt-dlp 版本：在线更新过的内核只有比它新时才用（app/core_update.py）
@@ -29,7 +32,10 @@ excludes = ['tkinter', 'unittest', 'pydoc', 'PySide6.QtNetwork', 'PySide6.QtQml'
             'PySide6.QtDBus', 'PySide6.QtConcurrent', 'PySide6.QtPrintSupport']
 
 # 网盘解析下载引擎（Go 编写，源码在 pan/；打包.bat 会先编译它）放进 _internal，由 app/pan.py 启动
-binaries = [('pan/bin/pan-engine.exe', '.')]
+binaries = [('pan/bin/pan-engine.exe', '.')] if os.path.isfile('pan/bin/pan-engine.exe') else []
+# ffmpeg 可选：仓库根有 ffmpeg/（打包.bat 会下载）就一起带上，没有就让程序用系统里的
+if os.path.isdir('ffmpeg'):
+    datas.append(('ffmpeg', 'ffmpeg'))
 
 a = Analysis(['main.py'], pathex=['.'], hiddenimports=hiddenimports, datas=datas, binaries=binaries, excludes=excludes)
 pyz = PYZ(a.pure)

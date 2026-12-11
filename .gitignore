@@ -64,3 +64,10 @@ pan/internal/provider/telegram/builtin/api.txt
 
 # 开发交接记录（本地用，含测试账号/链接说明）
 /开发交接/
+
+# build venv for material studio packaging
+.venv-build/
+android/.gradle/
+android/build/
+android/app/build/
+

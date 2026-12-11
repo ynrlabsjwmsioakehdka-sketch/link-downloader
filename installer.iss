@@ -1,4 +1,4 @@
-﻿; 链接解析下载器 安装包（Inno Setup 6）
+; 链接解析下载器 安装包（Inno Setup 6）
 ; 由 打包.bat 调用：ISCC /DAppVersion=x.y.z installer.iss
 ; 先运行 PyInstaller 生成 dist\链接解析下载器，再打成安装包 dist\installer\LinkDownloader-x.y.z-windows-setup.exe
 ;
@@ -60,7 +60,7 @@ Name: "desktopicon"; Description: "在桌面创建快捷方式"; GroupDescriptio
 ; 只装程序本身；就算 dist 文件夹里有旧版留下的个人数据，也不会打进安装包
 Source: "{#SrcDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#SrcDir}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SrcDir}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [InstallDelete]
 ; 升级时清掉上一版的程序文件，避免新旧文件混在一起

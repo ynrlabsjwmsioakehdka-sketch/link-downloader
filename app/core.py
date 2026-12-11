@@ -892,6 +892,14 @@ class Parser:
         self.pool.submit(self._run, url, on_result, on_error, on_expand, probe, on_status, extra)
 
     def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None):
+        # 万象素材台 Router Hook：豆包 / 公众号 / 视频号走自研解析；
+        # 抖音 / 小红书 / B站 先试自研直链，不成就返回 False 交给下面原版逻辑。
+        try:
+            from .material_studio.router import try_handle
+        except Exception:  # noqa: BLE001 - 附加包缺失时原版照常工作
+            try_handle = None
+        if try_handle is not None and try_handle(self, url, on_result, on_error, on_status, extra):
+            return
         settings = self.get_settings()
         logger = _Logger(self.log)
         extra = extra or {}
@@ -1368,6 +1376,10 @@ class DownloadManager:
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
     def _download(self, task):
+        # 万象素材台：平台适配器自带下载/解密/归档实现（视频号解密、公众号文章包、豆包 Referer）
+        if getattr(task.video, 'material_job', None) or (task.video.info or {}).get('material_platform'):
+            from .material_studio.download import run_material_download
+            return run_material_download(self, task)
         task.stage, task.error, task._stream_progress = '', '', {}
         task.speed, task.eta = 0, None
         if task.option.kind == 'gallery':
