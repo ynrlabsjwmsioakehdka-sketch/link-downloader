@@ -6,6 +6,8 @@ which isn't registered in download history.
 """
 from __future__ import annotations
 
+from importlib import import_module
+
 from .history import like_arg
 
 _KIND = """CASE
@@ -52,7 +54,9 @@ def page(history, search='', platform='', label='', offset=0, limit=48, section=
     with history._lock:
         db = history.conn
         if desktop:
-            from .local_media import desktop_kind
+            # Keep Android free of desktop readers. Reuse the initialized module
+            # without invoking PySide's source inspection hook on every page.
+            desktop_kind = import_module('.local_media', __package__).desktop_kind
             db.create_function("desktop_kind", 4, desktop_kind, deterministic=True)
         fields = _FIELDS.replace(_KIND, kind)
         rows = _rows(db.execute(f"SELECT {fields} FROM downloads WHERE {where} "

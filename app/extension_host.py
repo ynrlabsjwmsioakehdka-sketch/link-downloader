@@ -76,7 +76,9 @@ def canonical_url(raw):
 
 class _HTTP(HTTPServer):
     """One bounded, short-lived request at a time. Never listen outside IPv4 loopback."""
-    allow_reuse_address = False
+    # On POSIX the server can otherwise remain blocked by its own TIME_WAIT
+    # connections on restart. Windows must retain exclusive address ownership.
+    allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
     request_queue_size = 6
 
     def server_bind(self):
