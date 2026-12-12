@@ -1,8 +1,8 @@
-"""Smoke check the local Debug APK built by :app:assembleDebug.
+"""Smoke check the local Debug APK or a verified production APK supplied by --apk.
 
 Use CPython 3.13 on the build machine. Only the two packaged Python archives
 are added to a clean interpreter. No user profile, key store or device is used.
-Offline unless --video-url is provided. Only run with a trusted local build.
+Offline unless --video-url or --online-from is provided. Only use trusted builds.
 """
 import argparse
 import hashlib
@@ -52,6 +52,14 @@ with open('sample.zip', 'rb') as book:
 result = dict(version=APP_VERSION, python=sys.version.split()[0], core=__version__,
               ejs=_bundled.YTDLP_EJS, adapters=ids, history='ok', zip_slice='ok')
 args = json.load(sys.stdin)
+if args.get('online_from'):
+    old = json.loads(bridge.app_check(args['online_from']))
+    here = json.loads(bridge.app_check(APP_VERSION))
+    assert old['ok'] and old['version'] == APP_VERSION, old.get('error', 'wrong version')
+    assert old['name'].endswith('-android.apk') and old['digest'] and old['sections']
+    assert here['ok'] and not here['version'], here.get('error', 'unexpected update')
+    result['online'] = dict(previous=args['online_from'], name=old['name'], digest=old['digest'],
+                            same_version_suppressed=True)
 if args['urls']:
     import runpy
     from pathlib import Path
@@ -95,16 +103,25 @@ def compare_code(archive):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apk', type=Path, default=APK)
+    parser.add_argument('--online-from', help='Check the live Release from this older version and from the APK version')
     parser.add_argument('--video-url', action='append', default=[])
     parser.add_argument('--ffmpeg', type=Path, default=ROOT / 'ffmpeg/ffmpeg.exe')
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 13):
         raise SystemExit("Run with the Android build's CPython 3.13 interpreter.")
-    with TemporaryDirectory() as folder, ZipFile(APK) as apk:
+    with TemporaryDirectory() as folder, ZipFile(args.apk) as apk:
         required = ('AndroidManifest.xml', 'classes.dex', 'lib/arm64-v8a/libpanengine.so',
-                    'lib/arm64-v8a/libpython3.13.so', 'res/font/vdsans_regular.ttf')
+                    'lib/arm64-v8a/libpython3.13.so')
         for name in required:
             assert apk.getinfo(name).file_size, name
+        # AAPT shortens production resource paths. Verify actual font content.
+        fonts = {hashlib.sha256(apk.read(n)).digest() for n in apk.namelist()
+                 if n.startswith('res/') and n.endswith('.ttf')}
+        reference = ROOT / 'android/app/src/main/res/font'
+        assert (reference / 'vdsans_regular.ttf').is_file()
+        for path in reference.glob('*.ttf'):
+            assert hashlib.sha256(path.read_bytes()).digest() in fonts, path.name
         for part in ('app.imy', 'requirements-common.imy'):
             (Path(folder) / part).write_bytes(apk.read('assets/chaquopy/' + part))
         deny = {'PySide6', 'PyQt6', 'PyQt5', 'cv2', 'torch', 'numpy', 'PIL', 'playwright', 'tensorflow', 'onnxruntime',
@@ -126,14 +143,14 @@ def main():
         env = dict(os.environ)
         for var in ('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME'):
             env[var] = folder
-        data = dict(urls=args.video_url, probe=str(ROOT / 'tools/verify_phone_streams.py'),
+        data = dict(online_from=args.online_from, urls=args.video_url, probe=str(ROOT / 'tools/verify_phone_streams.py'),
                     ffmpeg=str(args.ffmpeg.resolve()))
         out = subprocess.check_output([sys.executable, '-I', '-S', '-c', PROBE], cwd=folder, env=env,
                                       input=json.dumps(data).encode('ascii'), timeout=60 + 420 * len(args.video_url))
         report = json.loads(out)
         report['code_matches'] = count
-    with APK.open('rb') as file:
-        report.update(sha256=hashlib.file_digest(file, 'sha256').hexdigest(), bytes=APK.stat().st_size)
+    with args.apk.open('rb') as file:
+        report.update(sha256=hashlib.file_digest(file, 'sha256').hexdigest(), bytes=args.apk.stat().st_size)
     print(json.dumps(report, indent=2))
     if any(item['status'] != 'ok' for item in report.get('videos', [])):
         raise SystemExit(1)

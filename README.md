@@ -64,6 +64,6 @@ python -m venv .venv
 
 ## 工程资料
 
-[本轮验收](docs/实测报告-2.11.md) · [性能对比](docs/性能基准-2.11.md) · [PRD](docs/PRD.md) · [架构与迁移](docs/架构.md) · [更新与发布](docs/更新与发布.md) · [六平台历史实测](docs/实测报告.md) · [公众号专项](docs/公众号验收.md) · [受限样本](docs/平台-2.11.md) · [迭代记录](docs/迭代记录.md) · [Release 说明](发布说明/2.12.0.md)
+[本轮验收](docs/实测报告-2.12.md) · [性能对比](docs/性能基准-2.11.md) · [PRD](docs/PRD.md) · [架构与迁移](docs/架构.md) · [更新与发布](docs/更新与发布.md) · [六平台历史实测](docs/实测报告.md) · [公众号专项](docs/公众号验收.md) · [受限样本](docs/平台-2.11.md) · [迭代记录](docs/迭代记录.md) · [Release 说明](发布说明/2.12.0.md)
 
 本工程在 link-downloader 和万象素材台的基础上演进，沿用 [GPL-3.0](LICENSE)。保留原作者 Copyright (C) 2026 MoyerZhang-Claude 及[第三方声明](THIRD_PARTY_NOTICES.md)。各平台商标仅用于识别对应的服务。使用本软件不产生第三方内容授权。反馈问题时请勿提交个人登录信息、临时下载地址或私密内容。
