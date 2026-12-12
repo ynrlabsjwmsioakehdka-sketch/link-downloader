@@ -434,6 +434,20 @@ func TestDecryptWhileDownloading(t *testing.T) {
 	checkFile(t, path, plain)
 }
 
+// 一次 Read 就到段尾时，限速器仍应收到这笔流量并响应取消。
+func TestRateLimitFinalRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d := &Download{opts: Options{Limiter: NewRateLimiter(1)}}
+	stall := time.NewTimer(time.Minute)
+	defer stall.Stop()
+	buf := make([]byte, 65537)
+	n, err := d.fill(ctx, bytes.NewReader(buf), buf, stall, &segment{end: int64(len(buf))}, 0)
+	if n != len(buf) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("末次读取未执行限速等待，n=%d err=%v", n, err)
+	}
+}
+
 func TestRateLimit(t *testing.T) {
 	ts := &testServer{data: randomData(t, 4<<20)}
 	srv := httptest.NewServer(ts)

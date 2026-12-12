@@ -243,7 +243,9 @@ def _encoder_args(ffprobe, video, fps):
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     cap = min(16000, max(3000, int((kbps or 1700) * 3.5 * (1.4 if fps > 60 else 1.0))))
-    return ['-c:v:0', 'libx264', '-preset', 'faster', '-crf', '23', '-maxrate', f'{cap}k', '-bufsize', f'{cap * 2}k',
+    # Several downloads can finish together. Keep x264's frame-thread buffers bounded per job.
+    threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+    return ['-c:v:0', 'libx264', '-threads:v:0', str(threads), '-preset', 'faster', '-crf', '23', '-maxrate', f'{cap}k', '-bufsize', f'{cap * 2}k',
             '-pix_fmt:v:0', 'yuv420p']
 
 
@@ -268,7 +270,8 @@ def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=N
         # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，资源管理器里照样显示封面
         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
-        cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', os.path.abspath(video), *maps,
+        cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-threads', '2', '-filter_threads', '2',
+               '-i', os.path.abspath(video), *maps,
                '-filter:v:0', f'fps={fps},ass=dm.ass',
                *_encoder_args(os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe'), os.path.abspath(video), fps),
                '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]

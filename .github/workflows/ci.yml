@@ -1,11 +1,12 @@
-# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（不联网解析真实网站，几分钟内出结果）
+# 自动检查：每次推送到主分支或开发分支、每个 Pull Request 都跑一遍（不联网解析真实网站，几分钟内出结果）
 name: 检查
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -14,33 +15,72 @@ jobs:
   python:
     name: Python 核心（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
       - name: 安装测试依赖
-        run: python -m pip install requests
+        run: python -m pip install -r requirements.txt -r requirements-material.txt
       - name: 语法检查（电脑版和手机版的 Python 代码）
-        run: python -m compileall -q app android/app/src/main/python tools
+        run: python -m compileall -q app android/app/src/main/python tools ms_vendor tests
       - name: 软件更新测试
         run: python tools/test_app_update.py
+      - name: 标签、分平台校验、草稿与更新器选择
+        run: python tools/test_release_211.py
+      - name: 解析内核、运行时和产品标识回归
+        run: python tools/test_updates.py
       - name: 核心离线回归测试
         run: python tools/test_core_offline.py
+      - name: 六平台自检
+        run: python tools/selfcheck_material.py
+      - name: Windows 准备 FFmpeg
+        if: runner.os == 'Windows'
+        run: python tools/prepare_ffmpeg.py
+      - name: Windows 界面与快捷键
+        if: runner.os == 'Windows'
+        run: python tools/review_ui.py
+      - name: Windows 更新弹窗
+        if: runner.os == 'Windows'
+        run: python tools/review_update.py
+      - name: Windows 气泡点击、忽略、去重和历史翻页
+        if: runner.os == 'Windows'
+        run: python tools/review_desktop211.py
+      - name: Windows 离线播放器与本地素材
+        if: runner.os == 'Windows'
+        run: python tools/review_viewer.py
+      - name: 手机归档、分页与队列
+        run: python -m unittest discover -s android -p 'test_*.py'
+      - name: 素材插件回归测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+          WX_TEST_HLS: ${{ runner.os == 'Windows' && '1' || '0' }}
+        run: python -m unittest discover -s tests
 
   go:
     name: 网盘引擎（Go）
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '3'
+      GOMEMLIMIT: 4GiB
     defaults:
       run:
         working-directory: pan
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: pan/go.mod
           cache-dependency-path: pan/go.sum

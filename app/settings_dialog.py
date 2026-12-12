@@ -1,12 +1,11 @@
 """设置面板：盖在主窗口上的模态面板（像 Claude 应用的设置），左边分类、右边一行行的选项，改了立即生效。"""
 import datetime
 import os
-import sys
 import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
@@ -21,7 +20,8 @@ from .config import (
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
-         ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
+         ('notify', '通知', 'bell'), ('extension', '浏览器扩展', 'link'),
+         ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
          ('about', '关于', 'info')]
 
 
@@ -110,7 +110,6 @@ class SettingsPanel(ui.Overlay):
         super().__init__(host, 960, 680)
         self.win = win
         self.s = win.settings
-        self._proc = None
         v = QVBoxLayout(self.panel)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -140,7 +139,10 @@ class SettingsPanel(ui.Overlay):
         navw = _clear()
         navw.setLayout(nav)
         navw.setFixedWidth(210)
-        body.addWidget(navw)
+        # Large sidebar fonts must leave the bottom categories reachable.
+        nav_scroll = ui_scroll(navw)
+        nav_scroll.setFixedWidth(navw.width() + 12)
+        body.addWidget(nav_scroll)
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
         v.addLayout(body, 1)
@@ -157,7 +159,7 @@ class SettingsPanel(ui.Overlay):
             self.pages[key] = sa
         self._sig = _UpdateSignals()
         self._sig.progress.connect(lambda p: self.update_btn.setText(f'下载中 {p * 100:.0f}%'))
-        self._sig.done.connect(self._frozen_update_done)
+        self._sig.done.connect(self._update_done)
         self._sig.app_done.connect(self._app_check_done)
         self._sig.deno_progress.connect(lambda p: self.deno_btn.setText(f'下载中 {p * 100:.0f}%'))
         self._sig.deno_done.connect(self._deno_done)
@@ -263,6 +265,11 @@ class SettingsPanel(ui.Overlay):
         return sp
 
     # ------------------------------------------------------------ 常规
+    def _page_extension(self, lay):
+        from .extension_panel import ExtensionPanel
+        self.extension_panel = ExtensionPanel(self.win)
+        lay.addWidget(self.extension_panel)
+
     def _page_general(self, lay):
         self._section(lay, '外观', first=True)
         seg = Segmented([('system', 'monitor', '跟随系统'), ('light', 'sun', '浅色'), ('dark', 'moon', '深色')],
@@ -303,9 +310,9 @@ class SettingsPanel(ui.Overlay):
         self.hotkey_edit.setPlaceholderText('例如 Ctrl+Alt+D')
         self.hotkey_edit.setFixedWidth(180)
         self.hotkey_edit.editingFinished.connect(self._set_hotkey)
-        self.hotkey_desc = self._row(lay, '全局快捷键', '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用',
+        self.hotkey_desc = self._row(lay, '全局快捷键', '复制支持的作品链接后按下，可在屏幕角落预览。留空关闭快捷键',
                                      self.hotkey_edit)
-        self._row(lay, '剪贴板提示', '复制了新链接、切回本窗口时，在输入框上方提示是否解析',
+        self._row(lay, '剪贴板提示', '默认仅前台提示。可在托盘菜单的「后台链接」中启用预览或静默下载',
                   self._toggle('auto_parse_clipboard'))
 
     # ------------------------------------------------------------ 字体
@@ -435,6 +442,8 @@ class SettingsPanel(ui.Overlay):
                   self._toggle('show_hdr'))
         self._row(lay, '同时保存封面', '下载视频时另存一张与视频同名的 JPG（也可以在输入框下方的「封面」开关切换）',
                   self._toggle('save_cover'))
+        self._row(lay, '修复抖音备用图水印', '官方原图不可用时才检查已标记的备用图。保留原文件，另存修复副本',
+                  self._toggle('repair_watermark'))
         self._row(lay, '把封面写进视频文件', '资源管理器缩略图、播放器里直接显示封面', self._toggle('embed_cover'))
         self._section(lay, '网盘下载')
         self.pan_spins = {}
@@ -782,18 +791,16 @@ class SettingsPanel(ui.Overlay):
     # ------------------------------------------------------------ 解析内核
     def _page_core(self, lay):
         self._section(lay, '解析内核（yt-dlp）', first=True)
-        frozen = getattr(sys, 'frozen', False)
         self.update_btn = _btn('检查并更新', self._update_core, 'primary')
         self.core_desc = self._row(lay, '当前版本', '网站改版导致解析失败时，更新内核通常就能恢复。更新后重启软件生效。',
                                    self.update_btn)
         self._row(lay, '更新通道', '预览版每天更新，网站改版后修得最快，偶尔会有新问题；一般用稳定版就够了',
                   self._combo('core_channel', [('stable', '稳定版'), ('nightly', '预览版')], 220))
         self._row(lay, '启动时检查新版本', '解析失败、看起来像是内核过期时也会马上检查一次', self._toggle('check_core_update'))
-        if frozen:
-            self._row(lay, '自动下载新内核', '检查到新版本就在后台下载好，窗口底部提示「重启后生效」；关闭则只提示有新版本',
-                      self._toggle('auto_core_update'))
-            self.core_reset_row = self._row(lay, '恢复为内置版本', '在线更新后反而出问题时使用，重启后生效',
-                                            _btn('恢复', self._reset_core))
+        self._auto_core = self._toggle('auto_core_update')
+        self._row(lay, '自动下载新内核', '后台下载到应用数据目录，重启后生效。关闭后只提示新版本。', self._auto_core)
+        self.core_reset_row = self._row(lay, '恢复为内置版本', '重启后使用随附版本，同时关闭自动下载，随时可以重新开启。',
+                                        _btn('恢复', self._reset_core))
         self._section(lay, 'YouTube 组件（Deno）')
         self.deno_btn = _btn('', self._deno_clicked)
         self.deno_desc = self._row(lay, 'YouTube 组件', '', self.deno_btn)
@@ -801,9 +808,8 @@ class SettingsPanel(ui.Overlay):
 
     def _refresh_core_version(self):
         ver = core_update.current_version(block=False)
-        frozen = getattr(sys, 'frozen', False)
-        pending = core_update.pending_version() if frozen else None
-        self.core_desc.title.setText(f'当前版本 {ver}' + ('（已在线更新）' if frozen and core_update.override_active() else ''))
+        pending = core_update.pending_version()
+        self.core_desc.title.setText(f'当前版本 {ver}' + ('（已在线更新）' if core_update.override_active() else ''))
         if pending:
             self.core_desc.setText(f'新版本 {pending} 已下载，重启软件后生效。')
             self.update_btn.setText('立即重启')
@@ -816,7 +822,12 @@ class SettingsPanel(ui.Overlay):
         self._refresh_core_version()
 
     def _reset_core(self):
-        core_update.reset_frozen()
+        try:
+            core_update.reset_frozen()
+        except (OSError, RuntimeError) as exc:
+            self.core_desc.setText(f'恢复失败：{exc}')
+            return
+        self._auto_core.setChecked(False)
         self.update_btn.setText('检查并更新')
         self.core_desc.setText('已恢复为内置版本，重启软件后生效。')
         self.win._core_pending, self.win._core_new = False, ''
@@ -824,47 +835,22 @@ class SettingsPanel(ui.Overlay):
         self.win._place_toast()
 
     def _update_core(self):
-        frozen = getattr(sys, 'frozen', False)
-        if frozen and core_update.pending_version():        # 已经下载好了：按钮是「立即重启」
+        if core_update.pending_version():        # 已经下载好了：按钮是「立即重启」
             self.win._restart()
             return
         self.update_btn.setEnabled(False)
-        if frozen:
-            self.update_btn.setText('检查中…')
-            channel = self.s.core_channel
+        self.update_btn.setText('检查中…')
+        channel = self.s.core_channel
 
-            def work():
-                try:
-                    old, new, updated = core_update.update_frozen(self._sig.progress.emit, channel)
-                    self._sig.done.emit(True, old, new, updated, '')
-                except Exception as e:  # noqa: BLE001
-                    self._sig.done.emit(False, '', '', False, str(e))
-            threading.Thread(target=work, daemon=True).start()
-            return
-        self.update_btn.setText('更新中…')
-        self._proc = QProcess(self)
-        self._proc.setProcessChannelMode(QProcess.MergedChannels)
-        self._proc.finished.connect(self._update_done)
-        self._proc.start(sys.executable.replace('pythonw.exe', 'python.exe'),
-                         ['-m', 'pip', 'install', '-U', '--disable-pip-version-check',
-                          *(['--pre'] if self.s.core_channel == 'nightly' else []), 'yt-dlp[default,curl-cffi]'])
+        def work():
+            try:
+                old, new, updated = core_update.update_frozen(self._sig.progress.emit, channel)
+                self._sig.done.emit(True, old, new, updated, '')
+            except Exception as e:  # noqa: BLE001
+                self._sig.done.emit(False, '', '', False, str(e))
+        threading.Thread(target=work, daemon=True).start()
 
-    def _update_done(self, code, _status):
-        out = bytes(self._proc.readAll()).decode('utf-8', 'replace')
-        self.update_btn.setEnabled(True)
-        self.update_btn.setText('检查并更新')
-        if code == 0:
-            ver = next((line.split('yt-dlp-')[-1].split()[0] for line in out.splitlines()
-                        if 'Successfully installed' in line and 'yt-dlp-' in line), None)
-            msg = f'已更新到 yt-dlp {ver}，重启软件后生效。' if ver else '内核已是最新版本。'
-            self.core_desc.setText(msg)
-            if ver:
-                self.win.notice.show_notice(f'解析内核已更新到 {ver}，重启后生效', '立即重启', self.win._restart)
-                self.win._place_toast()
-        else:
-            self.core_desc.setText('更新失败：' + (out.strip().splitlines() or ['未知错误'])[-1][:200])
-
-    def _frozen_update_done(self, ok, old, new, updated, error):
+    def _update_done(self, ok, old, new, updated, error):
         self.update_btn.setEnabled(True)
         self.update_btn.setText('检查并更新')
         if not ok:
@@ -935,8 +921,8 @@ class SettingsPanel(ui.Overlay):
                   '已经下好的视频、网盘文件，右键选「上传到谷歌云盘」。进度显示在对应的下载任务上。')
         self._row(lay, '上传后保留本地文件', '关闭后，上传成功的文件会移到回收站（可以从回收站恢复）',
                   self._toggle('cloud_keep_local'), tip=False)
-        self._row(lay, '云盘里的位置', '链接解析下载器 / 视频分区 / 平台 / 年-月\n'
-                  '链接解析下载器 / 网盘分区 / 网盘名 / 年-月\n认不出来源平台的网站放在「其他网站」',
+        self._row(lay, '云盘里的位置', '万象下载器 / 视频分区 / 平台 / 年-月\n'
+                  '万象下载器 / 网盘分区 / 网盘名 / 年-月\n认不出来源平台的网站放在「其他网站」',
                   self._cloud_open_btn)
         self._section(lay, '帮助')
         self._row(lay, '使用教程与常见问题', '第一次用要先在 Google Cloud 创建一个自己的密钥（免费，约 10 分钟，只需做一次）',

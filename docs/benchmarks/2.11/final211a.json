@@ -1,0 +1,55 @@
+{
+  "ui": {
+    "first_paint_ms": 1838,
+    "idle_mib": 94.7,
+    "loaded": [],
+    "scroll": [
+      [
+        0,
+        34.0,
+        73.2
+      ],
+      [
+        6,
+        51.8,
+        27.7
+      ],
+      [
+        12,
+        47.0,
+        32.5
+      ],
+      [
+        0,
+        57.7,
+        24.2
+      ],
+      [
+        6,
+        62.3,
+        17.2
+      ],
+      [
+        12,
+        62.4,
+        17.2
+      ]
+    ],
+    "before_reader_mib": 120.2,
+    "reader_first_ms": 306,
+    "reader_complete_ms": 1407,
+    "reader_items": 155,
+    "reader_peak_mib": 146.9,
+    "reader_closed_mib": 128.9,
+    "decode_ms": 894,
+    "seek_ms": 104,
+    "end_mib": 269.9,
+    "peak_mib": 297.2
+  },
+  "network": {
+    "wall_s": 2.345,
+    "cpu_pct_one_core": 197.3,
+    "requests": 19,
+    "verified_mib": 72
+  }
+}

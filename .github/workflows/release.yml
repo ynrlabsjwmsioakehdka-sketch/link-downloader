@@ -1,0 +1,312 @@
+name: 双端构建与正式发布
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布当前版本（仅 main 或对应版本标签，未选中时只构建演练）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wanxiang-release-${{ (github.event_name == 'push' || inputs.publish) && 'publish' || 'rehearsal' }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  GOPROXY: https://proxy.golang.org,direct
+  GOSUMDB: sum.golang.org
+
+jobs:
+  preflight:
+    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - id: identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          tag=$(python tools/release_contract.py guard)
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              python tools/release_contract.py guard --tag "$GITHUB_REF_NAME"
+            elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::正式发布只允许 main 或与产品版本匹配的标签。"
+              exit 1
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py advance --from-stdin
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    needs: [preflight, tests]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: pan/go.mod
+          cache: false
+      - name: 安装编译依赖
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements.txt -r requirements-material.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path 'C:\mingw64\bin\gcc.exe') { 'C:\mingw64\bin' | Out-File $env:GITHUB_PATH -Append }
+          if (!(Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup --version=6.5.4 --yes --no-progress
+          }
+      - name: 构建 Go 和 Windows 客户端，验证真实视频帧、版本、插件与 CRC
+        run: python tools/build_release.py windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: approved-windows
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/installer/WanxiangDownloader-${{ needs.preflight.outputs.version }}-windows-setup.exe
+            dist/installer/WanxiangDownloader-${{ needs.preflight.outputs.version }}-windows.zip
+            dist/installer/SHA256SUMS-windows.txt
+
+  extension:
+    needs: [preflight, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: 校验扩展声明和权限
+        run: python tools/build_release.py extension
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: approved-extension
+          if-no-files-found: error
+          path: |
+            dist/installer/WanxiangDownloader-${{ needs.preflight.outputs.version }}-extension.zip
+            dist/installer/SHA256SUMS-extension.txt
+
+  android:
+    needs: [preflight, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.digest.outputs.apk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: pan/go.mod
+          cache: false
+      - name: SDK 37 与 NDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"'
+      - name: 一次性测试证书与空白 APK 的双签名验证
+        run: WX_TEST_SDK="$ANDROID_HOME" python tools/test_release_211.py
+      - name: 在不带发布凭据的环境编译
+        env:
+          WANXIANG_NDK_VERSION: '27.2.12479018'
+        run: python tools/build_release.py android --unsigned
+      - id: digest
+        working-directory: android/app/build/outputs/apk/release
+        run: |
+          sha256sum app-release-unsigned.apk > SHA256SUMS-unsigned.txt
+          echo "apk=$(cut -d' ' -f1 SHA256SUMS-unsigned.txt)" >> "$GITHUB_OUTPUT"
+          echo "已验收无签名 APK 的版本、ABI、清单、内核和 CRC。此临时产物仅供构建核验，禁止安装或上传到 Release。" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-android
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+            android/app/build/outputs/apk/release/SHA256SUMS-unsigned.txt
+
+  sign:
+    if: github.event_name == 'push' || inputs.publish
+    needs: [preflight, windows, android, extension]
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      signed: ${{ steps.mode.outputs.signed }}
+    timeout-minutes: 15
+    steps:
+      - name: 检查正式签名配置是否齐全
+        id: mode
+        env:
+          READY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_STORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' && vars.ANDROID_CERT_SHA256 != '' }}
+        run: |
+          echo "signed=$READY" >> "$GITHUB_OUTPUT"
+          if [[ "$READY" != true ]]; then
+            warning="未完整配置 Android 密钥库、口令、别名或 ANDROID_CERT_SHA256。仅保留 unsigned-android 构建演练，正式发布仅含 Windows 和浏览器扩展。"
+            echo "::warning::$warning"
+            echo "$warning" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.mode.outputs.signed == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: steps.mode.outputs.signed == 'true'
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        if: steps.mode.outputs.signed == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: steps.mode.outputs.signed == 'true'
+        with:
+          name: unsigned-android
+          path: build/unsigned
+      - name: 确认待签包
+        if: steps.mode.outputs.signed == 'true'
+        env:
+          EXPECTED: ${{ needs.android.outputs.digest }}
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          echo "$EXPECTED  build/unsigned/app-release-unsigned.apk" | sha256sum --check -
+          mkdir -p dist/installer
+      - name: 一次性签名
+        if: steps.mode.outputs.signed == 'true'
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_B64:?}" "${KEY_ALIAS:?}" "${STORE_PASS:?}" "${KEY_PASS:?}"
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/wanxiang.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
+          unset KEYSTORE_B64
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --v1-signing-enabled true --v2-signing-enabled true --v4-signing-enabled false \
+            --out "dist/installer/WanxiangDownloader-$VERSION-android.apk" build/unsigned/app-release-unsigned.apk
+      - name: 验证正式证书、包名、版本、内核和 ABI
+        if: steps.mode.outputs.signed == 'true'
+        env:
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: python tools/build_release.py android --verify-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.mode.outputs.signed == 'true'
+        with:
+          name: approved-android
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/installer/WanxiangDownloader-${{ needs.preflight.outputs.version }}-android.apk
+            dist/installer/SHA256SUMS-android.txt
+
+  publish:
+    if: github.event_name == 'push' || inputs.publish
+    needs: [preflight, sign, windows, extension]
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    environment: production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: approved-*
+          merge-multiple: true
+          path: dist/installer
+      - name: 核实标签并上传草稿，校验后才发布
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNED: ${{ needs.sign.outputs.signed }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$TAG"
+          python tools/release_contract.py guard --tag "$tag"
+          prefix="dist/installer/WanxiangDownloader-$VERSION"
+          opts=()
+          files=("$prefix-windows-setup.exe" "$prefix-windows.zip" "$prefix-extension.zip" dist/installer/SHA256SUMS)
+          case "$SIGNED" in
+            true) files+=("$prefix-android.apk") ;;
+            false) opts+=(--without-android) ;;
+            *) echo "::error::未能确定签名状态，停止发布"; exit 1 ;;
+          esac
+          python tools/release_contract.py combine "${opts[@]}"
+          python tools/release_contract.py notes "${opts[@]}" > "$RUNNER_TEMP/release-notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py advance --from-stdin
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+            if [[ -z "$existing" ]]; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent
+            fi
+          fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$(git rev-parse HEAD)" ]]
+          gh release create "$tag" --verify-tag --draft --title "万象下载器 $VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${files[@]}"
+          id=$(gh release view "$tag" --json databaseId --jq .databaseId)
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | python tools/release_contract.py draft "${opts[@]}"
+          gh release edit "$tag" --draft=false --latest
+          for n in {1..8}; do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py latest --from-stdin "${opts[@]}"; then
+              echo "已校验 [正式发布]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag) 的摘要、文件名、版本和双端更新选择。包含正式 APK 为 $SIGNED。" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 8
+          done
+          echo "::error::已提交发布请求，但在线更新复核失败。请核查 latest 和客户端匹配。"
+          exit 1

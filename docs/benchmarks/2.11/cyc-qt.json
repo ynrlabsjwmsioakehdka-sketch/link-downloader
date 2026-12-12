@@ -1,0 +1,298 @@
+{
+  "empty": [
+    {
+      "handles": 462,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 462,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 462,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    },
+    {
+      "handles": 452,
+      "rss_mib": 42.8
+    }
+  ],
+  "video": [
+    {
+      "handles": 559,
+      "rss_mib": 119.9
+    },
+    {
+      "handles": 563,
+      "rss_mib": 126.7
+    },
+    {
+      "handles": 565,
+      "rss_mib": 127.1
+    },
+    {
+      "handles": 566,
+      "rss_mib": 141.1
+    },
+    {
+      "handles": 567,
+      "rss_mib": 147.5
+    },
+    {
+      "handles": 568,
+      "rss_mib": 147.5
+    },
+    {
+      "handles": 569,
+      "rss_mib": 148.7
+    },
+    {
+      "handles": 570,
+      "rss_mib": 148.8
+    },
+    {
+      "handles": 571,
+      "rss_mib": 148.7
+    },
+    {
+      "handles": 572,
+      "rss_mib": 148.9
+    },
+    {
+      "handles": 573,
+      "rss_mib": 149.0
+    },
+    {
+      "handles": 574,
+      "rss_mib": 148.8
+    },
+    {
+      "handles": 575,
+      "rss_mib": 149.1
+    },
+    {
+      "handles": 576,
+      "rss_mib": 149.1
+    },
+    {
+      "handles": 577,
+      "rss_mib": 149.0
+    },
+    {
+      "handles": 578,
+      "rss_mib": 149.3
+    },
+    {
+      "handles": 579,
+      "rss_mib": 149.4
+    },
+    {
+      "handles": 580,
+      "rss_mib": 149.3
+    }
+  ],
+  "both": [
+    {
+      "handles": 585,
+      "rss_mib": 151.0
+    },
+    {
+      "handles": 590,
+      "rss_mib": 150.8
+    },
+    {
+      "handles": 593,
+      "rss_mib": 151.5
+    },
+    {
+      "handles": 594,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 597,
+      "rss_mib": 152.0
+    },
+    {
+      "handles": 598,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 599,
+      "rss_mib": 151.8
+    },
+    {
+      "handles": 600,
+      "rss_mib": 152.0
+    },
+    {
+      "handles": 601,
+      "rss_mib": 152.1
+    },
+    {
+      "handles": 602,
+      "rss_mib": 152.2
+    },
+    {
+      "handles": 603,
+      "rss_mib": 151.2
+    },
+    {
+      "handles": 604,
+      "rss_mib": 152.1
+    },
+    {
+      "handles": 605,
+      "rss_mib": 152.1
+    },
+    {
+      "handles": 606,
+      "rss_mib": 152.1
+    },
+    {
+      "handles": 607,
+      "rss_mib": 151.3
+    },
+    {
+      "handles": 608,
+      "rss_mib": 151.3
+    },
+    {
+      "handles": 611,
+      "rss_mib": 151.3
+    },
+    {
+      "handles": 612,
+      "rss_mib": 150.8
+    }
+  ],
+  "reuse": [
+    {
+      "handles": 613,
+      "rss_mib": 151.5
+    },
+    {
+      "handles": 614,
+      "rss_mib": 151.7
+    },
+    {
+      "handles": 615,
+      "rss_mib": 151.6
+    },
+    {
+      "handles": 616,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 617,
+      "rss_mib": 151.1
+    },
+    {
+      "handles": 618,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 619,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 620,
+      "rss_mib": 151.9
+    },
+    {
+      "handles": 621,
+      "rss_mib": 152.1
+    },
+    {
+      "handles": 622,
+      "rss_mib": 152.2
+    },
+    {
+      "handles": 623,
+      "rss_mib": 152.2
+    },
+    {
+      "handles": 624,
+      "rss_mib": 151.6
+    },
+    {
+      "handles": 625,
+      "rss_mib": 152.3
+    },
+    {
+      "handles": 626,
+      "rss_mib": 152.4
+    },
+    {
+      "handles": 627,
+      "rss_mib": 152.3
+    },
+    {
+      "handles": 628,
+      "rss_mib": 152.4
+    },
+    {
+      "handles": 629,
+      "rss_mib": 151.6
+    },
+    {
+      "handles": 630,
+      "rss_mib": 152.3
+    }
+  ]
+}

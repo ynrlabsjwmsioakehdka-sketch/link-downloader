@@ -186,7 +186,8 @@ class DouyinShareIE(InfoExtractor):
             res = traverse_obj(data, ('loaderData', ..., 'videoInfoRes', {dict}), get_all=False)
             if res:
                 last_res = res
-                item = traverse_obj(res, ('item_list', 0, {dict}))
+                item = next((entry for entry in res.get('item_list') or [] if isinstance(entry, dict)
+                             and str(entry.get('aweme_id') or '') == str(aweme_id)), None)
                 if item:
                     return item
                 break
@@ -214,7 +215,11 @@ class DouyinShareIE(InfoExtractor):
                 continue
             size = int_or_none(self._search_regex(
                 r'/(\d+)$', urlh.headers.get('Content-Range') or '', 'size', default=None))
-            head = urlh.read()
+            # 部分 CDN 忽略 Range 直接返回整部作品。探测阶段只保留 MP4 头。
+            try:
+                head = urlh.read(65536)
+            finally:
+                urlh.close()
             width, height, vcodec = probe_mp4_header(head)
             if size and size in seen_sizes:
                 # 同一个文件（请求的清晰度不存在时服务器会回落到别的档位），原画优先标注
@@ -490,8 +495,8 @@ class XiaoHongShuNoteIE(InfoExtractor):
     IE_NAME = 'xiaohongshu:note'
     IE_DESC = '小红书'
     _VALID_URL = r'''(?x)https?://(?:
-        (?:www\.)?xhslink\.com/(?:[a-z]/)?[\w-]+|
-        (?:www\.)?(?:xiaohongshu|rednote)\.com/(?:explore|discovery/item|user/profile/[\da-f]+)/(?P<id>[\da-f]{24})
+        (?:(?:www|m)\.)?xhslink\.(?:com|cn)/(?:[a-z]/)?[\w-]+|
+        (?:(?:www|m)\.)?(?:xiaohongshu|rednote)\.com/(?:explore|discovery/item|note|user/profile/[\da-f]+)/(?P<id>[\da-f]{24})
     )'''
     _HEADERS = {'User-Agent': DESKTOP_UA, 'Referer': 'https://www.xiaohongshu.com/'}
 
@@ -500,13 +505,19 @@ class XiaoHongShuNoteIE(InfoExtractor):
         if not note_id:
             urlh = self._request_webpage(url, None, '解析短链接', headers=self._HEADERS)
             url = urlh.url
-            note_id = self._search_regex(r'/(?:explore|discovery/item|user/profile/[\da-f]+)/([\da-f]{24})',
+            note_id = self._search_regex(r'/(?:explore|discovery/item|note|user/profile/[\da-f]+)/([\da-f]{24})',
                                          url, 'note id')
         webpage = self._download_webpage(url, note_id, '下载笔记页', headers=self._HEADERS)
         state = self._search_json(r'window\.__INITIAL_STATE__\s*=', webpage, 'initial state', note_id,
                                   transform_source=js_to_json, default={})
-        note = traverse_obj(state, ('note', 'noteDetailMap', note_id, 'note', {dict})) or \
-            traverse_obj(state, ('note', 'noteDetailMap', ..., 'note', {dict}), get_all=False) or {}
+        # 原生回退仍须核对目标 ID，不能拿第一条推荐作品替代。
+        note = traverse_obj(state, ('note', 'noteDetailMap', note_id, 'note', {dict})) or {}
+        if not note or note.get('noteId', note_id) != note_id:
+            note = traverse_obj(state, ('note', 'noteDetailMap', ..., 'note',
+                                {lambda n: n if n.get('noteId') == note_id else None}), get_all=False) or {}
+        if not note:
+            mobile = traverse_obj(state, ('noteData', 'data', 'noteData', {dict})) or {}
+            note = mobile if mobile.get('noteId') == note_id else {}
         if not note:
             if '/login' in url or 'login' in (self._og_search_title(webpage, default='') or '').lower():
                 self.raise_login_required('小红书要求登录后才能看这篇笔记')

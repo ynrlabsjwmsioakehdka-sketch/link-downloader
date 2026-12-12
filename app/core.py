@@ -50,7 +50,13 @@ _LINK_RE = re.compile(_URL_RE.pattern + r'|(?<![A-Za-z0-9])(?-i:(BV1[0-9A-Za-z]{
 def extract_urls(text):
     """从分享文本中提取所有链接（去重、保持顺序）。单独的 B站 BV 号也算，补成视频链接。"""
     urls, seen = [], set()
-    for m in _LINK_RE.finditer(text or ''):
+    # 分享文案里可能夹着零宽字符或 Markdown 转义。先修复再切分，
+    # 否则手机、桌面都会在到达适配器之前截断链接。
+    text = re.sub('[\u200b\u2060\ufeff]', '', text or '')
+    text = text.replace(r'\/', '/').replace(r'\_', '_').replace(r'\&', '&')
+    text = re.sub(r'(?<![a-zA-Z0-9./_=:-])((?:(?:www|m)\.)?(?:xhslink\.(?:cn|com)|xiaohongshu\.com)/)',
+                  r'https://\1', text, flags=re.I)
+    for m in _LINK_RE.finditer(text):
         if m.group(1):                                  # BV 号：同一个视频的完整链接已经在前面出现过就不重复
             bv = m.group(1)
             if any(bv in x for x in urls):
@@ -86,6 +92,9 @@ PLATFORM_NAMES = {
 
 
 def platform_name(info):
+    if info.get('material_source'):
+        from .material_studio import PLATFORM_NAMES as material_names
+        return material_names.get(info['material_source'], '网页')
     key = info.get('extractor_key') or info.get('ie_key') or ''
     return PLATFORM_NAMES.get(key, key or '未知')
 
@@ -121,7 +130,7 @@ _ERROR_HINTS = [
 ]
 
 
-_LOGIN_RE = re.compile(r"Log ?in|login|logged|sign in|cookies|authentication|premium member|会员|not a bot|"
+_LOGIN_RE = re.compile(r"登录已过期|需要登录|请先登录|登录失效|Log ?in|login|logged|sign in|cookies|authentication|premium member|会员|not a bot|"
                        r"confirm you.re not a bot|Private video|age.?restrict|members.only", re.I)
 LOGIN_EXPIRED = '登录已过期'
 
@@ -449,9 +458,18 @@ def adopt_stray_cookie_files(folder=DATA):
 def ydl_opener(ydl):
     """给 fastdl 用的 urlopen(url, headers)：走 yt-dlp 的网络层（代理、Cookie 和解析时一致）。"""
     from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import HTTPError
 
     def urlopen(url, headers):
-        return ydl.urlopen(Request(url, headers=headers))
+        try:
+            return ydl.urlopen(Request(url, headers=headers))
+        except HTTPError as error:
+            # 探测和分段重试只读取状态码。异常响应不会交给 fastdl 的 finally 释放。
+            try:
+                error.close()
+            except OSError:
+                pass
+            raise
     return urlopen
 
 
@@ -643,11 +661,14 @@ GALLERY_TAG = '图文'
 
 def is_gallery(info):
     """图文帖（见 extractors.gallery_info）"""
-    return bool((info or {}).get('vd_gallery'))
+    return bool((info or {}).get('vd_gallery') or (info or {}).get('material_article') or
+                ((info or {}).get('material_platform') and len(info.get('material_parsed', {}).get('assets', [])) > 1))
 
 
 def gallery_summary(info):
     """卡片 / 解析记录上的一句话：「17 张图片」「4 张图片 · 2 段实况」"""
+    if (info or {}).get('material_summary'):
+        return info['material_summary']
     imgs = (info or {}).get('vd_gallery') or []
     lives = sum(1 for i in imgs if i.get('live'))
     return f'{len(imgs)} 张图片' + (f' · {lives} 段实况' if lives else '')
@@ -892,19 +913,26 @@ class Parser:
         self.pool.submit(self._run, url, on_result, on_error, on_expand, probe, on_status, extra)
 
     def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None):
-        # 万象素材台 Router Hook：豆包 / 公众号 / 视频号走自研解析；
-        # 抖音 / 小红书 / B站 先试自研直链，不成就返回 False 交给下面原版逻辑。
-        try:
-            from .material_studio.router import try_handle
-        except Exception:  # noqa: BLE001 - 附加包缺失时原版照常工作
-            try_handle = None
-        if try_handle is not None and try_handle(self, url, on_result, on_error, on_status, extra):
-            return
         settings = self.get_settings()
         logger = _Logger(self.log)
         extra = extra or {}
         if not extra and self._bili_list(url, settings, on_expand, on_error, on_status):
             return
+        from .material_studio import router
+        result = router.attempt(url, settings, on_status) if not extra else router.Attempt()
+        if result.video:
+            if not probe:
+                result.video.collection = None
+            on_result(url, result.video)
+            return
+        if result.platform == 'wechat' and '验证' in result.error:
+            on_error(url, '微信需要验证，请打开浏览器完成验证后读取文章', result.error)
+            return
+        if result.stop_fallback:
+            on_error(url, result.error, result.error)
+            return
+        if result.error:
+            self.log('info', f'{result.platform} 素材解析未完成，尝试原生解析 · {result.error[:140]}')
         ensure_js_runtime(url, settings, (lambda text: on_status(url, text)) if on_status else None, self.log)
         site_cookies_fresh(url, self.log)       # 用内置浏览器登录过这个网站：Cookie 有一阵没读了就先刷新
         opts = base_options(settings, logger)
@@ -927,6 +955,8 @@ class Parser:
                     time.sleep(1.5)
                     continue
                 # 报「需要登录」而这个网站登录过：从内置浏览器重新读一次 Cookie 再试；还不行就是登录过期了
+                if result.error and needs_login(result.error) and msg.startswith('暂不支持'):
+                    msg, raw = '请先登录该网站后重试', result.error
                 if needs_login(raw) and site_logged_in(url):
                     if not refreshed:
                         refreshed = True
@@ -934,6 +964,14 @@ class Parser:
                         if site_cookies_fresh(url, self.log, force=True):
                             continue
                     msg = f'{LOGIN_EXPIRED}：请重新登录这个网站（点「重新登录」，或 设置 → 网络与登录）'
+                backup = router.better_bili(result, url, settings, error=msg)
+                if backup:
+                    if not probe:
+                        backup.collection = None
+                    on_result(url, backup)
+                    return
+                if result.platform and router.should_sniff(msg, raw, True):
+                    msg = '暂不支持直接解析，正在查找网页资源'
                 on_error(url, parse_message(msg, raw), raw)
                 return
         if info.get('_type') == 'playlist':
@@ -962,12 +1000,35 @@ class Parser:
                                                  ('webpage_url', extra.get('page'))) if v})
             _apply_sniff_hint(info, extra)
         video = self._make(url, yt().YoutubeDL.sanitize_info(info, True), settings, logger.locked_formats)
+        backup = router.better_bili(result, url, settings, video.info, video.options)
+        if backup:
+            if not probe:
+                backup.collection = None
+            on_result(url, backup)
+            return
         if not settings.show_hdr and not any(o.kind == 'video' for o in video.options) and hdr_only(video.info):
             on_error(url, HDR_ONLY_MSG, '')
             return
+        if result.deferred:
+            video.options = router.bili_options(video.info, video.options)
+            if not any(o.kind == 'video' for o in video.options):
+                on_error(url, 'B站没有返回可下载的视频轨道，请确认作品仍可播放', '')
+                return
         if probe:      # 从选集里加入的视频不用再查一遍所属合集
             video.collection = collection.probe(info, url, lambda u: self._flat(u, settings))
         on_result(url, video)
+
+    def submit_article(self, url, on_result, on_error):
+        # 只有用户主动选择验证时才打开有界面的浏览器。
+        def read():
+            try:
+                from .material_studio.bridge import parse_material
+                video, _ = parse_material(url, url, self.get_settings(), browser=True)
+            except Exception as exc:
+                on_error(url, '微信验证未完成，未读取到文章', str(exc))
+            else:
+                on_result(url, video)
+        self.pool.submit(read)
 
     def _bili_list(self, url, settings, on_expand, on_error, on_status=None):
         """B站 UP 主主页 / 收藏夹 / 合集 / 系列 / 稍后再看：自己读列表、弹选集窗口（yt-dlp 的这几个提取器慢、
@@ -977,7 +1038,10 @@ class Parser:
         from . import bili_lists
         m = bili_lists.match(url)
         if m is None and bili_lists.is_short(url):
-            m = bili_lists.match(bili_lists.resolve_short(url, settings.proxy))
+            try:
+                m = bili_lists.match(bili_lists.resolve_short(url, settings.proxy))
+            except Exception:
+                return False
         if m is None:
             return False
         if on_status:
@@ -1043,6 +1107,7 @@ class DownloadTask:
         self.stage = ''
         self._stop = None          # None / 'pause' / 'cancel'
         self._stream_progress = {}
+        self.material_id = ''
         self._expected_name = ''
         self.save_cover = save_cover and bool(video.info.get('thumbnail'))
         self.overwrite = False     # 用户确认「重新下载」时覆盖已有文件
@@ -1272,6 +1337,8 @@ class DownloadManager:
 
     def resume(self, task):
         if task.status in (PAUSED, FAILED, CANCELED):
+            if task.status == FAILED and task.video.info.get('material_platform'):
+                task.refresh_material = True
             task.status, task._stop, task.error = QUEUED, None, ''
             self.on_update(task)
             self._schedule()
@@ -1288,8 +1355,11 @@ class DownloadManager:
         with self._lock:
             if task in self.tasks and task.status not in (RUNNING, MERGING):
                 self.tasks.remove(task)
-                return True
-        return False
+            else:
+                return False
+        if task.video.info.get('material_platform'):
+            self._cleanup_partial(task)
+        return True
 
     def _schedule(self):
         limit = self.get_settings().max_concurrent
@@ -1376,8 +1446,7 @@ class DownloadManager:
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
 
     def _download(self, task):
-        # 万象素材台：平台适配器自带下载/解密/归档实现（视频号解密、公众号文章包、豆包 Referer）
-        if getattr(task.video, 'material_job', None) or (task.video.info or {}).get('material_platform'):
+        if task.video.info.get('material_platform'):
             from .material_studio.download import run_material_download
             return run_material_download(self, task)
         task.stage, task.error, task._stream_progress = '', '', {}
@@ -1579,6 +1648,16 @@ class DownloadManager:
         y = yt()
         url = old['webpage_url']
         settings = self.get_settings()
+        if old.get('material_source'):
+            from .material_studio.router import attempt, same_bili_part
+            video = attempt(task.video.url, settings, refresh=True).video
+            if (video and not video.info.get('material_platform') and video.info.get('id') == old.get('id')
+                    and (old.get('material_source') != 'bilibili' or same_bili_part(old, video.info))
+                    and any(opt.format == task.option.format for opt in video.options)):
+                new = video.info
+                new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
+                task.video.info = new
+                return new
         ensure_js_runtime(url, settings, None, self.log)
         opts = base_options(settings, logger)
         opts['writesubtitles'] = True      # 和解析时一样把字幕 / 弹幕列表也取回来（不会下载）
@@ -1586,6 +1665,12 @@ class DownloadManager:
             new = y.YoutubeDL.sanitize_info(ydl.extract_info(url, download=False), True)
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
+        if old.get('extractor_key') == 'BiliBili':
+            from .material_studio.router import same_bili_part
+            if not same_bili_part(old, new):
+                raise y.DownloadError('B站作品或分 P 已变更，请移除旧任务后重新解析')
+        if old.get('extractor_key') == 'XiaoHongShuNote' and new.get('id') != old.get('id'):
+            raise y.DownloadError('小红书笔记已变更，请移除旧任务后重新解析')
         new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
         task.video.info = new
         return new
@@ -1603,7 +1688,7 @@ class DownloadManager:
     @staticmethod
     def _finish(task, exists=False):
         task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
-        size = _file_size(task.filepath)
+        size = 0 if os.path.isdir(task.filepath or "") else _file_size(task.filepath)
         if size:
             # 显示实际的文件大小：清晰度选项里的大小只是预估，片段任务的预估更是整个视频的
             task.downloaded = task.total = size
@@ -1812,6 +1897,10 @@ class DownloadManager:
                 task.filepath = path
 
     def _cleanup_partial(self, task):
+        if task.video.info.get('material_platform'):
+            from .material_studio.download import discard
+            discard(task)
+            return
         base = os.path.splitext(task._expected_name)[0] if task._expected_name else ''
         if not base:
             return

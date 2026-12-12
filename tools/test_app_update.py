@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -30,16 +31,16 @@ NOTES = '''一段开头的话。
 * 滚动更顺了
 
 ## 下载
-- LinkDownloader-9.9.9-windows-setup.exe
+- WanxiangDownloader-9.9.9-windows-setup.exe
 '''
 
 
 def release(body=NOTES, version='9.9.9', digest='sha256:' + 'ab' * 32):
     def asset(name, size):
-        return {'name': name, 'size': size, 'browser_download_url': f'https://example.invalid/{name}', 'digest': digest}
-    return {'html_url': 'https://example.invalid/release', 'published_at': '2026-11-10T08:00:00Z', 'body': body,
-            'assets': [asset(f'LinkDownloader-{version}-windows.zip', 200), asset(f'LinkDownloader-{version}-windows-setup.exe', 100),
-                       asset('LinkDownloader-2.1.1-android.apk', 50), asset('notes.txt', 1)]}
+        return {'name': name, 'size': size, 'browser_download_url': f'{app_update.GITHUB_URL}/releases/download/v{version}/{name}', 'digest': digest}
+    return {'tag_name': f'v{version}', 'html_url': f'{app_update.GITHUB_URL}/releases/tag/v{version}', 'published_at': '2026-11-10T08:00:00Z', 'body': body,
+            'assets': [asset(f'WanxiangDownloader-{version}-windows.zip', 200), asset(f'WanxiangDownloader-{version}-windows-setup.exe', 100),
+                       asset('WanxiangDownloader-2.1.1-android.apk', 50), asset('notes.txt', 1)]}
 
 
 class ParseRelease(unittest.TestCase):
@@ -61,8 +62,39 @@ class ParseRelease(unittest.TestCase):
         self.assertIsNotNone(app_update.parse_release(release(version='2.10.0'), 'windows', '2.9.0'))
         self.assertIsNone(app_update.parse_release(release(version='2.5.0'), 'windows', '2.5.0'))
 
+    def test_owner_and_channel(self):
+        for change in (dict(draft=True), dict(prerelease=True), dict(html_url='https://example.invalid'),
+                       dict(tag_name='v9.9.9-beta'), dict(tag_name='../outside')):
+            self.assertIsNone(app_update.parse_release(dict(release(), **change), 'windows'))
+        data = release()
+        for a in data['assets']:
+            a['browser_download_url'] = a['browser_download_url'].replace(app_update.REPO, 'someone/else')
+        self.assertIsNone(app_update.parse_release(data, 'windows'))
+        self.assertIsNone(app_update.parse_release(data, 'android'))
+
     def test_no_digest(self):
         self.assertEqual(app_update.parse_release(release(digest=None), 'windows', '1.0')['digest'], '')
+        self.assertIsNone(app_update.parse_release(release(digest=None), 'android', '1.0.0'))
+
+    def test_desktop_only_message_never_offers_test_apk(self):
+        import json
+        data = release()
+        apk = data['assets'][2]
+        with patch.object(app_update, '_opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.geturl.return_value = app_update._API
+            for suffix in ('android-debug.apk', 'android-unsigned.apk', 'android-test.apk'):
+                apk['name'] = 'WanxiangDownloader-9.9.9-' + suffix
+                apk['browser_download_url'] = f"{app_update.GITHUB_URL}/releases/download/v9.9.9/{apk['name']}"
+                response.read.return_value = json.dumps(data).encode('utf-8')
+                self.assertIsNone(app_update.check('android', current='1.0.0'))
+                status = app_update.check('android', current='1.0.0', explain=True)
+                self.assertEqual(status['version'], '')
+                self.assertIn('Android 正式包', status['message'])
+                self.assertNotIn('download', status)
+            response.read.return_value = json.dumps(release()).encode('utf-8')
+            self.assertIsNone(app_update.check('android', current='2.1.1', explain=True))
+            self.assertEqual(app_update.check('android', current='1.0.0', explain=True)['version'], '2.1.1')
 
 
 class ParseNotes(unittest.TestCase):
@@ -118,21 +150,36 @@ class DownloadInstaller(unittest.TestCase):
                 pass
         cls.srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.url = f'http://127.0.0.1:{cls.srv.server_port}/LinkDownloader-9.9.9-windows-setup.exe'
+        cls.url = f'http://127.0.0.1:{cls.srv.server_port}/WanxiangDownloader-9.9.9-windows-setup.exe'
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        # 仅替换 HTTP 传输，源校验与真实下载走同一路径。
+        op = app_update._opener()
+        mocked = patch.object(app_update, '_opener')
+        mocked.start().return_value.open.side_effect = lambda req, timeout: op.open(self.url, timeout=timeout)
+        self.addCleanup(mocked.stop)
 
     def rel(self, digest):
-        return {'download': self.url, 'name': 'LinkDownloader-9.9.9-windows-setup.exe', 'digest': digest, 'size': len(self.payload)}
+        return dict(app_update.parse_release(release(), 'windows'), digest=digest, size=len(self.payload))
+
+    def test_foreign_url_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                app_update.download_installer(dict(self.rel('f' * 64), download=self.url), d)
+            self.assertEqual(os.listdir(d), [])
 
     def test_good_digest(self):
         with tempfile.TemporaryDirectory() as d:
             seen = []
             path = app_update.download_installer(self.rel(hashlib.sha256(self.payload).hexdigest()), d, seen.append)
             self.assertTrue(os.path.isfile(path))
-            self.assertEqual(open(path, 'rb').read(), self.payload)
+            with open(path, 'rb') as f:
+                self.assertEqual(f.read(), self.payload)
             self.assertEqual(seen[-1], 1.0)
 
     def test_bad_digest_leaves_nothing(self):
@@ -152,7 +199,8 @@ class DownloadInstaller(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rel = self.rel(hashlib.sha256(self.payload).hexdigest())
             path = app_update.download_installer(rel, d)
-            again = app_update.download_installer(dict(rel, download='http://127.0.0.1:9/unreachable'), d)
+            with patch.object(app_update, '_opener', side_effect=AssertionError('发起了冗余请求')):
+                again = app_update.download_installer(rel, d)
             self.assertEqual(again, path)
 
     def test_stale_file_is_replaced(self):
@@ -161,7 +209,8 @@ class DownloadInstaller(unittest.TestCase):
             with open(os.path.join(d, rel['name']), 'wb') as f:
                 f.write(b'half downloaded or tampered')
             path = app_update.download_installer(rel, d)
-            self.assertEqual(open(path, 'rb').read(), self.payload)
+            with open(path, 'rb') as f:
+                self.assertEqual(f.read(), self.payload)
 
     def test_cancel_leaves_nothing(self):
         with tempfile.TemporaryDirectory() as d:
@@ -171,7 +220,7 @@ class DownloadInstaller(unittest.TestCase):
 
     def test_only_setup_exe(self):
         with tempfile.TemporaryDirectory() as d:
-            rel = dict(self.rel(hashlib.sha256(self.payload).hexdigest()), name='LinkDownloader-9.9.9-windows.zip')
+            rel = dict(self.rel(hashlib.sha256(self.payload).hexdigest()), name='WanxiangDownloader-9.9.9-windows.zip')
             with self.assertRaises(RuntimeError):
                 app_update.download_installer(rel, d)
 

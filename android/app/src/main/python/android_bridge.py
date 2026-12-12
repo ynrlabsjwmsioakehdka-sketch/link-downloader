@@ -4,6 +4,7 @@
 再交给 Kotlin 端用系统 MediaMuxer 合并成 MP4。
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -20,16 +21,30 @@ _core = None
 _history = None
 
 
+def trim_cache(visible):
+    """Compose supplies a snapshot while all parse slots are paused.
+
+    Keep a small grace window for command-line entry points and Bili list
+    sheets. Never evict entries still used by the queue or by a visible card.
+    """
+    keep = set(json.loads(visible))
+    with _lock:
+        for cache in (_infos, _cols):
+            for key in list(cache)[:-30]:
+                if key not in keep:
+                    del cache[key]
+
+
 def init(files_dir, cache_dir, crypto=None):
     """App 启动时调用：把登录信息、下载历史等放到 App 私有目录。
     crypto：Kotlin 端的 SecureStore（encrypt / decrypt，收发都是 base64 字符串），密钥在 Android Keystore 里。"""
     global _ready, _core, _history
     if _ready:
         return
-    os.environ['APPDATA'] = files_dir          # bilibili.py 把登录信息存在 %APPDATA%\\VideoDownloader
+    os.environ['APPDATA'] = files_dir          # bilibili.py 把登录信息存在 %APPDATA%\\WanxiangDownloader
     os.environ.setdefault('HOME', files_dir)
     os.environ['TMPDIR'] = cache_dir
-    # 在线更新过的解析内核（files/VideoDownloader/core_update）：必须在第一次导入 yt_dlp 之前装上
+    # 在线更新过的解析内核（files/WanxiangDownloader/core_update）：必须在第一次导入 yt_dlp 之前装上
     global _core_override
     try:
         from app import core_update
@@ -136,7 +151,9 @@ def _only_audio(formats, ok):
 
 
 def _is_aac(a):
-    return (a.get('acodec') or '').lower().startswith('mp4a') or a.get('ext') == 'm4a'
+    # M4A 是容器。B站也把 FLAC 和 E-AC-3 放在这里，不能直接交给 AAC 合流。
+    codec = str(a.get('acodec') or '').lower()
+    return codec.startswith(('mp4a', 'aac')) if codec else a.get('ext') == 'm4a'
 
 
 def _is_opus(a):
@@ -152,9 +169,23 @@ def _phone_formats(info):
     cache, keep = {}, []
     for f in formats:
         fam = core.codec_family(f.get('vcodec'))
-        if fam in ('av1', 'vp9') and core._is_video(f) and not core._has_audio(f):
+        if fam in ('av1', 'vp9', 'h265') and core._is_video(f):
             w, h, fps = int(f.get('width') or 0), int(f.get('height') or 0), float(f.get('fps') or 0)
             hdr = (f.get('dynamic_range') or 'SDR').upper() != 'SDR'      # HDR 要解码器支持 10 位 HDR 规格
+            # 单文件只需要解码能力。用 container_for() 会误删无需重新合并的单文件。
+            if core._has_audio(f) or fam == 'h265':
+                if _media_caps and w and h:
+                    mime = {'av1': 'video/av01', 'vp9': 'video/x-vnd.on2.vp9', 'h265': 'video/hevc'}[fam]
+                    k = (mime, w, h, round(fps), hdr)
+                    if k not in cache:
+                        try:
+                            cache[k] = bool(_media_caps.canDecode(mime, w, h, fps, hdr and fam != 'h265'))
+                        except Exception:
+                            cache[k] = True  # 老版本桥接层可能没有这个方法，保持原行为
+                    if not cache[k]:
+                        continue
+                keep.append(f)
+                continue
             k = (fam, w, h, round(fps), hdr)
             if k not in cache:
                 try:
@@ -164,7 +195,7 @@ def _phone_formats(info):
             c = cache[k]
             if not c or (c == 'webm' and not has_opus):
                 continue
-            f[_CONTAINER] = c
+            f = {**f, _CONTAINER: c}
         keep.append(f)
 
     return {**info, 'formats': keep}
@@ -261,6 +292,15 @@ def parse(url, probe=True):
     if bili is not None:
         return json.dumps(bili, ensure_ascii=False)
     s = _settings()
+    from app.material_studio import router
+    result = router.attempt(url, s, mobile=True)
+    if result.stop_fallback:
+        return json.dumps({'error': result.error, 'login': core.needs_login(result.error)}, ensure_ascii=False)
+    if result.video:
+        video = result.video
+        payload = _video_result(video.info, url, s, core._Logger(), probe, video)
+        if 'error' not in payload:
+            return json.dumps(payload, ensure_ascii=False)
     logger = core._Logger()
     opts = core.base_options(s, logger)
     opts['extract_flat'] = 'in_playlist'
@@ -270,8 +310,15 @@ def parse(url, probe=True):
             raw_info = ydl.sanitize_info(ydl.extract_info(url, download=False))
     except Exception as e:  # noqa: BLE001
         msg, raw = core.friendly_error(e)
+        backup = router.better_bili(result, url, s, error=msg, device_options=_phone_options)
+        if backup:
+            return json.dumps(_video_result(backup.info, url, s, core._Logger(), probe, backup,
+                                            prepared=backup.options), ensure_ascii=False)
         # 没有专门解析器的网站：读网页源码找视频地址（网页嗅探），找到了就当成这个链接的解析结果
-        raw_info = _sniff_page(url, opts) if msg.startswith('暂不支持') and url.startswith(('http://', 'https://')) else None
+        if result.error and ('验证' in result.error or core.needs_login(result.error)):
+            msg, raw = result.error, result.error
+        raw_info = (_sniff_page(url, opts) if url.startswith(('http://', 'https://')) and
+                    '验证' not in msg and router.should_sniff(msg, raw, result.platform) else None)
         if raw_info is None:
             if msg.startswith('暂不支持'):
                 msg = '暂不支持这个网站，网页里也没有找到视频地址（视频可能要登录才能看，或者在别的页面里）'
@@ -284,8 +331,18 @@ def parse(url, probe=True):
     if raw_info.get('_type') == 'playlist':
         # 注意：sanitize_info(…, True) 会删掉 entries，所以播放列表要在清理前处理
         return json.dumps(_playlist_result(raw_info, url, s, logger), ensure_ascii=False)
-    return json.dumps(_video_result(core.yt().YoutubeDL.sanitize_info(raw_info, True), url, s, logger, probe),
-                      ensure_ascii=False)
+    info = core.yt().YoutubeDL.sanitize_info(raw_info, True)
+    if result.deferred:
+        native, options = _phone_options(info)
+        backup = router.better_bili(result, url, s, native, options, device_options=_phone_options)
+        if backup:
+            return json.dumps(_video_result(backup.info, url, s, core._Logger(), probe, backup,
+                                            prepared=backup.options), ensure_ascii=False)
+        options = router.bili_options(native, options)
+        if not any(o.kind == 'video' for o in options) and not (not _show_hdr and core.hdr_only(native)):
+            return json.dumps({'error': 'B站没有返回此设备支持的视频轨道，请确认作品和设备支持的格式'}, ensure_ascii=False)
+        return json.dumps(_video_result(native, url, s, logger, probe, prepared=options), ensure_ascii=False)
+    return json.dumps(_video_result(info, url, s, logger, probe), ensure_ascii=False)
 
 
 def _bili_error(e):
@@ -400,17 +457,33 @@ def _playlist_result(raw_info, url, s, logger):
     return out or first_error or {'error': '播放列表是空的'}
 
 
-def _video_result(info, url, s, logger, probe=True):
+def _caption(info):
+    parsed = info.get('material_parsed') or {}
+    return str(info.get('description') or parsed.get('description') or parsed.get('desc')
+               or info.get('title') or '')[:32768]
+
+
+def _video_result(info, url, s, logger, probe=True, material=None, *, prepared=None):
     """一个视频（已经 sanitize 过的 info）→ 交给界面的解析结果（dict），并记一条解析记录"""
     core = _core
-    info, options = _phone_options(info)
+    if prepared is not None:
+        options = prepared
+    elif material and info.get('material_platform'):
+        options = material.options
+    else:
+        info, options = _phone_options(info)
     if not _show_hdr and not any(o.kind == 'video' for o in options) and core.hdr_only(info):
         return {'error': '这个视频只有 HDR / 杜比视界版本：在「下载选项」里打开「解析 HDR / 杜比视界版本」后可以下载'}
     if not options:
         return {'error': '这个视频的格式手机版暂时处理不了'}
     key = f'{info.get("extractor_key")}:{info.get("id")}'
-    col = None
-    if probe:
+    # 同一作品在登录、画质或设备能力改变后，索引 0 可能对应不同档位。
+    # 按实际选项表分开排队缓存，历史仍以 video_key 聚合。刷新地址不创建新键。
+    if info.get('extractor_key') in ('BiliBili', 'XiaoHongShuNote'):
+        signature = [(o.kind, o.format, o.tag) for o in options]
+        key += ':' + hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:16]
+    col = material.collection if material and probe else None
+    if probe and not material:
         from app import collection
         col = collection.probe(info, url, lambda u: core.Parser._flat(u, s))
     with _lock:
@@ -444,12 +517,15 @@ def _video_result(info, url, s, logger, probe=True):
         'uploader': info.get('uploader') or info.get('channel') or '',
         'duration': info.get('duration') or 0,
         'thumbnail': _cover_url(info),
+        'caption': _caption(info),
         'locked': logger.locked_formats,
         'subs': subs,
         'danmaku': core.has_danmaku(info),
         'comment_count': info.get('comment_count') or 0,
         'history': hist,
         'collection': _col_summary(col),
+        'article': bool(info.get('material_article')),
+        'materialWarning': ' · '.join(str(w) for w in (info.get('material_warnings') or [])[:2]),
         'gallery': core.gallery_summary(info) if core.is_gallery(info) else '',      # 图文帖：「17 张图片」
         'options': [{'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
                      'streams': len(o.streams)} for o in options],
@@ -513,9 +589,13 @@ def download(key, index, out_dir, callback, want_subs=True):
     core = _core
     callback = _SafeCallback(callback)
     with _lock:
-        info, options = _infos[key]
+        info, options = _infos.get(key, (None, None))
+    if not info or not options or not 0 <= index < len(options):
+        return json.dumps({'error': '该画质选项已经失效，请重新解析后再下载'}, ensure_ascii=False)
     opt = options[index]
     os.makedirs(out_dir, exist_ok=True)
+    if info.get('material_platform'):
+        return _download_material(info, opt, index, out_dir, callback)
     if opt.kind == 'gallery':
         try:
             files = _download_gallery(info, opt, out_dir, callback)
@@ -548,6 +628,52 @@ def download(key, index, out_dir, callback, want_subs=True):
                            'fallback': opt.tag if cand is not opt else '',
                            'ext': ext or 'mp4', 'nodes': nodes}, ensure_ascii=False)
     return json.dumps({'error': core.friendly_error(first_error)[0]}, ensure_ascii=False)
+
+
+def _download_material(info, option, index, out_dir, callback):
+    """复合任务在应用缓存完成。保持文章相对路径，整包交给 MediaStore。"""
+    from pathlib import Path
+    from zipfile import ZipFile
+    from app.material_studio.download import Transfer, download_bundle
+    root = Path(out_dir)
+    settings = _settings()
+    settings.connections = _connections
+    settings.repair_watermark = False  # 移动端保留原字节，不装桌面 OpenCV 运行库
+
+    def report(done, total, speed, stage, percent):
+        callback.bundle_progress(done, total, speed, stage, percent)
+
+    try:
+        with Transfer(settings, root / '.parts', callback.is_cancelled, report, lambda *_: None) as ctx:
+            out = download_bundle(info, option, root, ctx)
+            if not out.resolve().is_relative_to(root.resolve()):
+                raise ValueError('素材保存路径无效')
+            files = [out] if out.is_file() else sorted(p for p in out.rglob('*') if p.is_file())
+            if not files:
+                raise ValueError('没有生成有效素材')
+            media = [p for p in files if p.suffix.lower() in (
+                '.png', '.jpeg', '.jpg', '.webp', '.avif', '.heic', '.gif', '.mov', '.mp4')]
+            gallery = not info.get('material_article') and bool(media) and all(
+                p in media or p.name == 'metadata.json' for p in files) and out.is_dir()
+            if gallery:
+                files = media
+            elif out.is_dir():
+                archive = root / 'archive.zip'
+                with ZipFile(archive, 'w', allowZip64=True) as bundle:
+                    for file in files:
+                        ctx.check_cancelled()
+                        with file.open('rb') as source, bundle.open(file.relative_to(out).as_posix(), 'w', force_zip64=True) as target:
+                            while chunk := source.read(1024 * 1024):
+                                ctx.check_cancelled()
+                                target.write(chunk)
+                files = [archive]
+        return json.dumps({'files': list(map(str, files)), 'gallery': gallery, 'subs': [], 'title': info['title'],
+                           'tag': option.tag, 'index': index, 'fallback': '', 'nodes': [],
+                           'ext': files[0].suffix.lstrip('.'), 'count': len(files),
+                           'note': ' · '.join(ctx.warnings[:2])}, ensure_ascii=False)
+    except Exception as exc:
+        cancelled = callback.is_cancelled()
+        return json.dumps({'error': '已取消' if cancelled else str(exc), 'cancelled': cancelled}, ensure_ascii=False)
 
 
 class _Cancelled(Exception):
@@ -727,6 +853,13 @@ class _SafeCallback:
         except Exception:  # noqa: BLE001 - 进度显示失败不能拖垮下载
             pass
 
+    def bundle_progress(self, done, total, speed, stage, percent):
+        if hasattr(self._cb, 'on_bundle_progress'):
+            self._cb.on_bundle_progress(self._int(done), self._int(total), self._int(speed), str(stage),
+                                        int(percent * 1000))
+        else:
+            self.on_progress(done, total, speed, stage)
+
     def is_cancelled(self):
         try:
             return bool(self._cb.is_cancelled())
@@ -862,19 +995,37 @@ def _download_subs(info, out_dir, callback):
 def history_add(key, index, uri, size, suffix=''):
     with _lock:
         info, options = _infos.get(key, (None, None))
-    if not info:
-        return
+    if not info or not options or not 0 <= index < len(options):
+        raise ValueError('找不到下载对应的解析信息')
     v_title = info.get('title') or info.get('id')
     from app.history import video_key
     count = len(info.get('vd_gallery') or []) if options[index].kind == 'gallery' else 0     # 图文：几张图
     _history.add_record(video_key(info), v_title, _core.platform_name(info), info.get('uploader') or '',
-                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count)
+                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count,
+                        caption=_caption(info))
 
 
-def history_list(search='', section=-1):
-    """下载好的视频。section：-1 = 全部，其它 = 某个视频分区的 id"""
+def library_page(search='', platform='', label='', offset=0):
+    from app.library_query import page
+    return json.dumps(page(_history, search, platform, label, offset), ensure_ascii=False)
+
+
+def library_item(uri):
+    from app.library_query import by_uri
+    return json.dumps(by_uri(_history, str(uri)), ensure_ascii=False)
+
+
+def library_list(search='', section=-1):
+    """兼容旧版桥调用，仅返回一页带文案的记录。"""
     sec = None if int(section) < 0 else int(section)
-    return json.dumps(_history.recent(search, section=sec, kind='video'), ensure_ascii=False)
+    return json.dumps(_history.recent(search, limit=48, section=sec, kind='video'), ensure_ascii=False)
+
+
+def history_list(search='', section=-1, limit=500, offset=0):
+    """下载好的视频。section：-1 = 全部，其它 = 某个视频分区的 id"""
+    from app.library_query import page
+    rows = page(_history, search, limit=limit, offset=offset, section=section, facets=False)['rows']
+    return json.dumps(rows, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- 分区（和电脑版共用 app/history.py）
@@ -894,10 +1045,10 @@ def parse_add(kind, pkey, title, platform, uploader, url, info, count=0, size=0)
     return int(_history.add_parse(kind, pkey, title, platform, uploader, url, info, int(count), int(size)))
 
 
-def parse_list(search='', kind='', section=-1, limit=500):
+def parse_list(search='', kind='', section=-1, limit=500, offset=0):
     """kind：'' = 全部，'video' / 'pan'；section：-1 = 不限，其它 = 某个网盘分区"""
     sec = None if int(section) < 0 else int(section)
-    return json.dumps(_history.parses(search, limit=int(limit), kind=kind or None, section=sec), ensure_ascii=False)
+    return json.dumps(_history.parses(search, limit=min(500, max(1, int(limit))), kind=kind or None, section=sec, offset=max(0, int(offset))), ensure_ascii=False)
 
 
 def parse_counts():
@@ -951,19 +1102,46 @@ def history_delete(row_id):
 
 
 def history_clear():
+    from app.library_query import album_keys
+    removed = album_keys(_history)
     _history.clear()
+    return json.dumps(removed, ensure_ascii=False)
 
 
 def _cover_url(info):
-    url = info.get('thumbnail') or ''
-    if not url:
-        thumbs = [t for t in info.get('thumbnails') or [] if t.get('url')]
-        url = thumbs[-1]['url'] if thumbs else ''
-    if url.startswith('//'):
-        url = 'https:' + url
-    elif url.startswith('http://'):
-        url = 'https://' + url[7:]
-    return url
+    """Coil accepts real web images only. Some adapters supply a list or nested post image."""
+    from html import unescape
+    from urllib.parse import urlsplit
+
+    def candidates():
+        yield info.get('thumbnail')
+        thumbs = info.get('thumbnails')
+        if isinstance(thumbs, (tuple, list)):
+            yield from reversed(thumbs)
+        yield info.get('cover')
+        yield info.get('poster')
+        images = info.get('images')
+        if isinstance(images, (tuple, list)) and images:
+            yield images[0]
+
+    for value in candidates():
+        if isinstance(value, dict):
+            value = value.get('url') or value.get('src')
+        if not isinstance(value, str):
+            continue
+        url = unescape(value.strip()) if '&amp;' in value else value.strip()
+        if url.startswith('//'):
+            url = 'https:' + url
+        elif url.startswith('http://'):
+            url = 'https://' + url[7:]
+        try:
+            parts = urlsplit(url)
+            if parts.scheme == 'https' and parts.hostname and not parts.username and not parts.password:
+                return url
+        except ValueError:
+            continue
+    return ''
+
 
 
 # 磁力链接交给网盘引擎（BT 种子）。它里面常带着没编码的 Tracker / 网页源地址（&tr=http://…），找视频链接前先去掉
@@ -1204,7 +1382,7 @@ def _register_v8_provider():
         PROVIDER_NAME = 'android-v8'
         JS_RUNTIME_NAME = 'android-v8'
         PROVIDER_VERSION = '1.0'
-        BUG_REPORT_LOCATION = '链接解析下载器'
+        BUG_REPORT_LOCATION = 'WanxiangDownloader'
 
         @property
         def runtime_info(self):
@@ -1289,14 +1467,14 @@ def app_check(current):
     （见 app_update.parse_release）；没有新版时 version 为空。"""
     from app import app_update
     try:
-        rel = app_update.check('android', current)
+        rel = app_update.check('android', current, explain=True)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'ok': False, 'error': _net_error(e)})
     return json.dumps({'ok': True, **(rel or {'version': ''})})
 
 
 def comments_fetch(url, opts_json, out_root, callback, yt_key=''):
-    """抓评论区并导出到 out_root（App 缓存目录）；Kotlin 端再把文件存进「下载/链接解析下载器/评论」。
+    """抓评论区并导出到 out_root（App 缓存目录）；Kotlin 端再把文件存进「下载/WanxiangDownloader/评论」。
     网页把图片、头像、表情嵌在里面（只有一个文件，手机上打开、发给别人都能看到图）。
     callback（Kotlin 对象）：on_progress(json 字符串)、is_cancelled()。
     yt_key：YouTube Data API v3 密钥（可选；空 = 用 yt-dlp 抓）。

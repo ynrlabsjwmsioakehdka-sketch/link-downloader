@@ -47,7 +47,7 @@ data class PanTask(val id: String, val provider: String, val name: String, val s
 /**
  * 网盘下载引擎：和电脑版是同一个 Go 程序（源码在项目根目录的 pan/），编译成 libpanengine.so 随 App 安装。
  * App 启动它，通过标准输入 / 输出一行一个 JSON 通信（协议见 pan/cmd/pan-engine/main.go）。
- * 负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载；文件直接写进「下载/链接解析下载器/网盘」。
+ * 负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载；文件直接写进「下载/WanxiangDownloader/网盘」。
  * 数据（任务列表、加密的账号）在 App 私有目录 files/pan，加密密钥由 Android Keystore 保管。
  */
 object PanEngine {
@@ -89,7 +89,7 @@ object PanEngine {
     private var stopping = false
     private var restarts = 0
 
-    /** 网盘文件保存在「下载/链接解析下载器/网盘」（按网盘分子文件夹，里面按分享的目录结构）。 */
+    /** 网盘文件保存在「下载/WanxiangDownloader/网盘」（按网盘分子文件夹，里面按分享的目录结构）。 */
     fun downloadRoot(): File =
         File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "${Storage.FOLDER}/网盘")
 

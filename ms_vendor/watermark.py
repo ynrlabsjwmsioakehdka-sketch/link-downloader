@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 
-try:                       # 桌面端有 opencv；Android（Chaquopy）上没有，降级成「只存原图」
-    import cv2
-except Exception:          # noqa: BLE001
-    cv2 = None
-try:
-    import numpy as np
-except Exception:          # noqa: BLE001
-    np = None
+import cv2
+import numpy as np
 from PIL import Image, ImageOps
+
+# Imported only by the shared image-repair worker.
+cv2.setNumThreads(1)
 
 
 @dataclass(frozen=True)
@@ -25,20 +21,10 @@ class WatermarkDetection:
     mask_area: int
 
 
-def open_image_bytes(content: bytes) -> Image.Image:
-    """Open image bytes and normalize EXIF orientation."""
-
-    image = Image.open(BytesIO(content))
-    return ImageOps.exif_transpose(image)
-
-
 def detect_douyin_watermark(image: Image.Image) -> WatermarkDetection:
     """Detect a lower-center Douyin image watermark and build a repair mask."""
 
-    if np is None or cv2 is None:
-        raise RuntimeError('本地去水印需要 opencv-python 与 numpy；当前环境没有，已跳过')
-    rgb = np.array(image.convert("RGB"))
-    height, width = rgb.shape[:2]
+    width, height = image.size
     full_mask = np.zeros((height, width), dtype=np.uint8)
 
     if width < 320 or height < 320:
@@ -49,7 +35,7 @@ def detect_douyin_watermark(image: Image.Image) -> WatermarkDetection:
     y1 = int(height * 0.76)
     y2 = int(height * 0.985)
 
-    roi = rgb[y1:y2, x1:x2]
+    roi = np.asarray(image.crop((x1, y1, x2, y2)).convert("RGB"))
     hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
     gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
 
@@ -58,54 +44,34 @@ def detect_douyin_watermark(image: Image.Image) -> WatermarkDetection:
     edge_band = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8), iterations=1)
     candidates = cv2.bitwise_and(bright_low_sat, edge_band)
 
-    component_count, labels, stats, centroids = cv2.connectedComponentsWithStats(candidates, 8)
-    filtered = np.zeros_like(candidates)
-    kept = 0
-    xs: list[int] = []
-    total_area = 0
-    digit_like = 0
-    lower_area = 0
-
-    roi_height, roi_width = candidates.shape[:2]
-    for component_id in range(1, component_count):
-        left, top, comp_width, comp_height, area = stats[component_id]
-        if area < 8 or area > 1800:
-            continue
-        if comp_width < 3 or comp_height < 5:
-            continue
-        if comp_width > roi_width * 0.22 or comp_height > roi_height * 0.62:
-            continue
-        if top < roi_height * 0.18:
-            continue
-
-        cx, cy = centroids[component_id]
-        if not (roi_width * 0.08 <= cx <= roi_width * 0.92 and cy >= roi_height * 0.28):
-            continue
-
-        if (
-            roi_width * 0.24 <= cx <= roi_width * 0.86
-            and roi_height * 0.65 <= cy <= roi_height * 0.9
-            and 15 <= comp_width <= 45
-            and 35 <= comp_height <= 82
-            and 120 <= area <= 650
-        ):
-            digit_like += 1
-        if cy >= roi_height * 0.58:
-            lower_area += int(area)
-
-        filtered[labels == component_id] = 255
-        kept += 1
-        total_area += int(area)
-        xs.extend([int(left), int(left + comp_width)])
-
-    horizontal_span = (max(xs) - min(xs)) if xs else 0
+    _, labels, stats, centroids = cv2.connectedComponentsWithStats(candidates, 8)
+    roi_height, roi_width = candidates.shape
+    # One pass over the component table, then a vectorized label lookup.
+    # Avoid rescanning an entire image for each component on textured images.
+    left, top, w, h, area = stats.T
+    cx, cy = centroids.T
+    valid = ((area >= 8) & (area <= 1800)
+             & (w >= 3) & (w <= roi_width * 0.22)
+             & (h >= 5) & (h <= roi_height * 0.62) & (top >= roi_height * 0.18)
+             & (cx >= roi_width * 0.08) & (cx <= roi_width * 0.92) & (cy >= roi_height * 0.28))
+    valid[0] = False  # Background.
+    digit_like = np.count_nonzero(valid
+                                  & (cx >= roi_width * 0.24) & (cx <= roi_width * 0.86)
+                                  & (cy >= roi_height * 0.65) & (cy <= roi_height * 0.9)
+                                  & (w >= 15) & (w <= 45) & (h >= 35) & (h <= 82)
+                                  & (area >= 120) & (area <= 650))
+    kept = int(np.count_nonzero(valid))
+    total_area = int(area[valid].sum())
+    lower_area = int(area[valid & (cy >= roi_height * 0.58)].sum())
+    horizontal_span = int((left + w)[valid].max() - left[valid].min()) if kept else 0
     horizontal_ratio = horizontal_span / max(roi_width, 1)
     digit_signature = digit_like >= 3 and total_area >= 1500 and horizontal_ratio >= 0.25
     band_signature = kept >= 10 and total_area >= 1500 and lower_area >= 1200 and horizontal_ratio >= 0.45
-    found = (digit_signature or band_signature) and total_area <= 50000
+    found = digit_signature and band_signature and total_area <= 50000
     if not found:
         return WatermarkDetection(False, full_mask, kept, total_area)
 
+    filtered = valid[labels].astype(np.uint8) * 255
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3))
     filtered = cv2.morphologyEx(filtered, cv2.MORPH_CLOSE, close_kernel, iterations=1)
     dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -122,28 +88,29 @@ def remove_douyin_wallpaper_watermark(image: Image.Image) -> tuple[Image.Image, 
     if not detection.found:
         return image.convert("RGB"), False
 
-    rgb = np.array(image.convert("RGB"))
-    repaired = cv2.inpaint(rgb, detection.mask, 5, cv2.INPAINT_TELEA)
-    return Image.fromarray(repaired), True
+    x, y, width, height = cv2.boundingRect(detection.mask)
+    left, top = max(0, x - 12), max(0, y - 12)
+    right = min(image.width, x + width + 12)
+    bottom = min(image.height, y + height + 12)
+    result = image.convert("RGB")
+    roi = np.asarray(result.crop((left, top, right, bottom)))
+    mask = detection.mask[top:bottom, left:right]
+    repaired = cv2.inpaint(roi, mask, 5, cv2.INPAINT_TELEA)
+    result.paste(Image.fromarray(repaired), (left, top))
+    return result, True
 
 
-def save_image_as_jpeg(
-    content: bytes,
-    output_path: str | Path,
-    remove_watermark: bool = True,
-    quality: int = 95,
-) -> tuple[int, int]:
-    """Save downloaded image bytes as JPEG, optionally cleaning a detected watermark."""
-
-    image = open_image_bytes(content)
-    if remove_watermark:
-        try:
-            image, _ = remove_douyin_wallpaper_watermark(image)
-        except RuntimeError:
-            pass          # 没装 opencv 的环境：保留原图，不影响保存
-
-    image = image.convert("RGB")
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, "JPEG", quality=quality, optimize=True)
-    return image.size
+def repair_fallback(path: Path, stage: Path) -> bool:
+    """Keep the original unchanged. Emit a separate, lossless copy only on detection."""
+    with Image.open(path) as source:
+        width, height = source.size
+        if min(width, height) < 320 or getattr(source, "is_animated", False):
+            return False
+        if width * height > 16_000_000:
+            raise ValueError("图片分辨率过高")
+        image = ImageOps.exif_transpose(source)
+        repaired, changed = remove_douyin_wallpaper_watermark(image)
+        if not changed:
+            return False
+        repaired.save(stage, "PNG")
+        return True

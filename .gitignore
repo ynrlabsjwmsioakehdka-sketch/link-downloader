@@ -70,4 +70,4 @@ pan/internal/provider/telegram/builtin/api.txt
 android/.gradle/
 android/build/
 android/app/build/
-
+android/.kotlin/

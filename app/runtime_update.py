@@ -3,7 +3,7 @@
 yt-dlp 从 2025.11 起解 YouTube 的验证要靠外部 JS 运行时（推荐 Deno）。普通用户的电脑上既没有 Deno 也没有 Node.js，
 YouTube 就会少清晰度或者直接失败。Deno 约 40 MB（解压后 110 MB），所以第一次解析 YouTube 时才下载一次：
 从 Deno 官方 GitHub Releases 下载 Windows 版 zip，用 GitHub API 给出的 sha256（asset.digest）核对后，
-解压到 %APPDATA%\\VideoDownloader\\runtime\\deno.exe；之后每周检查一次新版本。
+解压到 %APPDATA%\\WanxiangDownloader\\runtime\\deno.exe；之后每周检查一次新版本。
 启动后第一次使用前还会核对 deno.exe 的哈希（数据目录用户可写，文件被换掉就删除重下，不运行来路不明的程序）。
 """
 import hashlib
@@ -25,9 +25,9 @@ CHECK_EVERY = 7 * 86400
 
 _REPO = 'denoland/deno'
 _API = f'https://api.github.com/repos/{_REPO}/releases/latest'
-_UA = {'User-Agent': 'LinkDownloader-runtime', 'Accept': 'application/vnd.github+json'}
+_UA = {'User-Agent': 'WanxiangDownloader-runtime', 'Accept': 'application/vnd.github+json'}
 _lock = threading.Lock()
-_verified = None            # (修改时间, 大小)：这次启动后已经核对过哈希的那个 deno.exe
+_verified = None            # (文件编号, 修改时间, 大小)：这次启动后已经核对过哈希的那个 deno.exe
 log = None                  # 可选：log(level, msg)，由界面接到日志页
 
 
@@ -58,7 +58,8 @@ def _opener(proxy=''):
 def _load_meta():
     try:
         with open(META, encoding='utf-8') as f:
-            return json.load(f)
+            meta = json.load(f)
+            return meta if isinstance(meta, dict) and isinstance(meta.get('deno'), dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -90,7 +91,7 @@ def deno_path():
         st = os.stat(DENO)
     except OSError:
         return None
-    key = (st.st_mtime, st.st_size)
+    key = (st.st_ino, st.st_mtime_ns, st.st_size)
     if _verified == key:
         return DENO
     with _lock:
@@ -118,11 +119,16 @@ def latest(proxy='', timeout=20):
     op = _opener(proxy)
     try:
         with op.open(urllib.request.Request(_API, headers=_UA), timeout=timeout) as r:
+            if r.geturl() != _API:
+                raise RuntimeError('Deno 发布信息已重定向')
             data = json.load(r)
         asset = next((a for a in data.get('assets') or [] if a.get('name') == name), None)
         digest = (asset or {}).get('digest') or ''
-        if asset and digest.startswith('sha256:'):
-            return ((data.get('tag_name') or '').lstrip('v'), asset['browser_download_url'], digest[7:].lower(),
+        tag = data.get('tag_name') or ''
+        url = f'https://github.com/{_REPO}/releases/download/{tag}/{name}'
+        if (asset and re.fullmatch('sha256:[0-9a-fA-F]{64}', digest) and re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag)
+                and not data.get('prerelease') and not data.get('draft') and asset.get('browser_download_url') == url):
+            return (tag[1:], url, digest[7:].lower(),
                     int(asset.get('size') or 0))
     except Exception as e:  # noqa: BLE001 - API 有每小时次数限制，失败时走下面的备用办法
         _log('info', f'GitHub API 没有取到 Deno 的版本信息（{e}），改用发布页的校验文件')
@@ -140,7 +146,13 @@ def latest(proxy='', timeout=20):
 
 def install(progress=None, proxy=''):
     """下载并安装最新的 Deno。progress(0~1)。校验不通过绝不安装。返回版本号。"""
-    version, url, sha, size = latest(proxy)
+    with _install_lock:
+        return _install(latest(proxy), progress, proxy)
+
+
+def _install(release, progress, proxy):
+    global _verified
+    version, url, sha, size = release
     os.makedirs(RUNTIME_DIR, exist_ok=True)
     part = os.path.join(RUNTIME_DIR, 'deno.zip.part')
     h = hashlib.sha256()
@@ -162,18 +174,19 @@ def install(progress=None, proxy=''):
             while chunk := src.read(1024 * 1024):
                 dst.write(chunk)
         exe_sha = _sha256(tmp_exe)
-        os.replace(tmp_exe, DENO)           # 正在被使用时会失败：下次再装
+        # 读取线程不能在新文件和新清单之间按旧校验值删除新文件。
+        with _lock:
+            os.replace(tmp_exe, DENO)
+            _verified = None
+            meta = _load_meta()
+            meta['deno'] = {'version': version, 'sha256': exe_sha, 'checked': time.time()}
+            _save_meta(meta)
     finally:
         for p in (part, DENO + '.new'):
             try:
                 os.remove(p)
             except OSError:
                 pass
-    meta = _load_meta()
-    meta['deno'] = {'version': version, 'sha256': exe_sha, 'checked': time.time()}
-    _save_meta(meta)
-    global _verified
-    _verified = None
     if progress:
         progress(1.0)
     _log('info', f'YouTube 组件（Deno {version}）已安装到 {DENO}')
@@ -191,7 +204,7 @@ def ensure(progress=None, proxy=''):
     with _install_lock:
         path = deno_path()
         if not path:
-            install(progress, proxy)
+            _install(latest(proxy), progress, proxy)
             path = deno_path()
     return path
 
@@ -205,9 +218,12 @@ def check_update(proxy='', force=False):
     if not force and time.time() - (info.get('checked') or 0) < CHECK_EVERY:
         return None
     with _install_lock:
-        version = latest(proxy)[0]
+        meta = _load_meta()
+        info = meta.get('deno') or {}
+        release = latest(proxy)
+        version = release[0]
         if version and version != info.get('version'):
-            return install(None, proxy)
+            return _install(release, None, proxy)
         info['checked'] = time.time()
         meta['deno'] = info
         _save_meta(meta)

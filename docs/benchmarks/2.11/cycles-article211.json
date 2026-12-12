@@ -1,0 +1,56 @@
+[
+  {
+    "reader_ms": 363,
+    "complete_with_image_ms": 895,
+    "max_interval_ms": 134,
+    "blocks": 155,
+    "open_rss_mib": 108.5,
+    "closed_rss_mib": 94.4,
+    "closed_handles": 678
+  },
+  {
+    "reader_ms": 124,
+    "complete_with_image_ms": 629,
+    "max_interval_ms": 124,
+    "blocks": 155,
+    "open_rss_mib": 109.7,
+    "closed_rss_mib": 95.3,
+    "closed_handles": 680
+  },
+  {
+    "reader_ms": 131,
+    "complete_with_image_ms": 674,
+    "max_interval_ms": 158,
+    "blocks": 155,
+    "open_rss_mib": 107.8,
+    "closed_rss_mib": 96.5,
+    "closed_handles": 682
+  },
+  {
+    "reader_ms": 138,
+    "complete_with_image_ms": 683,
+    "max_interval_ms": 131,
+    "blocks": 155,
+    "open_rss_mib": 111.4,
+    "closed_rss_mib": 97.2,
+    "closed_handles": 684
+  },
+  {
+    "reader_ms": 131,
+    "complete_with_image_ms": 709,
+    "max_interval_ms": 136,
+    "blocks": 155,
+    "open_rss_mib": 104.1,
+    "closed_rss_mib": 98.1,
+    "closed_handles": 686
+  },
+  {
+    "reader_ms": 151,
+    "complete_with_image_ms": 825,
+    "max_interval_ms": 207,
+    "blocks": 155,
+    "open_rss_mib": 113.2,
+    "closed_rss_mib": 99.0,
+    "closed_handles": 688
+  }
+]

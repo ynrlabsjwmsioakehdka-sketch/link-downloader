@@ -1397,7 +1397,7 @@ class Composer(QWidget):
         self.right = QHBoxLayout()
         self.right.setSpacing(6)
         self.bar.addLayout(self.right)
-        self.send = IconButton('arrow_up', '解析（Enter）', size=32, icon_size=18, variant='accent', radius=9)
+        self.send = IconButton('arrow_up', '解析（Enter 或 Ctrl+Enter，Shift+Enter 换行）', size=32, icon_size=18, variant='accent', radius=9)
         self.send.clicked.connect(self._submit)
         self.bar.addWidget(self.send)
         v.addLayout(self.bar)

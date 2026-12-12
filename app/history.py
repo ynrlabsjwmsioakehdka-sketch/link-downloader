@@ -1,4 +1,4 @@
-"""历史：数据存在数据目录（%APPDATA%\\VideoDownloader）的 history.db（手机版在 App 私有目录），电脑版和手机版共用这份代码。
+"""历史：数据存在数据目录（%APPDATA%\\WanxiangDownloader）的 history.db（手机版在 App 私有目录），电脑版和手机版共用这份代码。
 
 两种记录：
 - downloads 下载记录：下载好的视频。用于「已下载过」提示、侧边栏「最近下载」和视频分区。
@@ -18,23 +18,26 @@ import time
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 6
+SCHEMA = 7
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
 BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'brand_x', VIDEO),
                     ('youtube', 'YouTube', 'brand_youtube', VIDEO), ('douyin', '抖音', 'brand_douyin', VIDEO),
                     ('kuaishou', '快手', 'brand_kuaishou', VIDEO),
+                    ('xiaohongshu', '小红书', 'book', VIDEO), ('wechat', '微信公众号', 'file_text', VIDEO),
+                    ('channels', '微信视频号', 'film', VIDEO), ('doubao', '豆包', 'sparkle', VIDEO),
                     ('baidu', '百度网盘', 'brand_baidupan', PAN), ('quark', '夸克网盘', 'brand_quark', PAN),
                     ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
                     ('telegram', 'Telegram', 'brand_telegram', PAN),       # 5：Telegram 频道（2.6.0）
                     ('torrent', 'BT 种子', 'magnet', PAN)]                    # 6：磁力链接 / BT 种子（2.7.0）
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
+                 '小红书': 'xiaohongshu', '微信公众号': 'wechat', '微信视频号': 'channels', '豆包': 'doubao',
                  '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram',
                  'BT 种子': 'torrent'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
-         'kind', 'count')
+         'kind', 'count', 'caption')
 _BATCH_COLS = ('id', 'provider', 'share_id', 'title', 'url', 'save_dir', 'task_ids', 'ts', 'state', 'record_id')
 _PARSE_COLS = ('id', 'kind', 'pkey', 'title', 'orig_title', 'platform', 'uploader', 'url', 'info', 'count', 'size', 'ts',
                'section_id')
@@ -68,7 +71,7 @@ class History:
             return
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(downloads)')}
         for col, typ in (('section_id', 'INTEGER'), ('custom_title', 'TEXT'), ('kind', "TEXT DEFAULT 'video'"),
-                         ('count', 'INTEGER DEFAULT 0')):
+                         ('count', 'INTEGER DEFAULT 0'), ('caption', 'TEXT')):
             if col not in cols:
                 self.conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {typ}')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
@@ -87,9 +90,11 @@ class History:
             if key not in have:
                 self.conn.execute('INSERT INTO sections (name, icon, platform, builtin, sort, ts, kind) VALUES (?,?,?,1,?,?,?)',
                                   (name, icon, key, i, time.time(), kind))
-        if ver < 1:
+        if ver < 7:
             # 以前的记录按平台归入内置分区（只在升级时做一次，之后用户「移出分区」的不会被放回去）
             for plat, key in PLATFORM_KEYS.items():
+                if ver >= 1 and key not in ('wechat', 'channels', 'doubao', 'xiaohongshu'):
+                    continue
                 self.conn.execute('UPDATE downloads SET section_id=(SELECT id FROM sections WHERE builtin=1 AND platform=?) '
                                   'WHERE section_id IS NULL AND platform=?', (key, plat))
         self.conn.execute('''CREATE TABLE IF NOT EXISTS parses (
@@ -119,9 +124,9 @@ class History:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
         self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                        task.tag, task.filepath, size, count=count)
+                        task.tag, task.filepath, size, count=count, caption=v.info.get('description'))
 
-    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0):
+    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, caption=''):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
@@ -135,8 +140,8 @@ class History:
             self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
-                'custom_title, kind, count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count))
+                'custom_title, kind, count, caption) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count, str(caption or '')[:32768]))
             self.conn.commit()
             return cur.lastrowid
 
@@ -174,19 +179,22 @@ class History:
                 (video_key(info),)).fetchall()
         return [{'quality': q, 'filepath': p, 'ts': ts, 'exists': bool(p) and os.path.exists(p)} for q, p, ts in rows]
 
-    def recent(self, search='', limit=500, section=None, kind=None):
+    def recent(self, search='', limit=500, section=None, kind=None, vkey=None, offset=0):
         """最近的下载记录。title 是显示用的名字（改过名就是新名字），orig_title 是原标题。
         section：None = 全部，0 = 没有分区的，其它 = 某个分区；kind：None = 两类都要，'video' / 'pan' = 只要一类。"""
         sql = ('SELECT id, COALESCE(NULLIF(custom_title, \'\'), title), platform, uploader, url, quality, filepath, size, ts, '
-               "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads")
+               "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0), COALESCE(caption, '') FROM downloads")
         where, args = [], []
         if kind:
             where.append("COALESCE(kind, 'video')=?")
             args.append(kind)
+        if vkey:
+            where.append('vkey=?')
+            args.append(vkey)
         if search:
             where.append("(title LIKE ? ESCAPE '\\' OR custom_title LIKE ? ESCAPE '\\' OR uploader LIKE ? ESCAPE '\\' "
-                         "OR platform LIKE ? ESCAPE '\\')")
-            args += [like_arg(search)] * 4
+                         "OR platform LIKE ? ESCAPE '\\' OR caption LIKE ? ESCAPE '\\' OR filepath LIKE ? ESCAPE '\\')")
+            args += [like_arg(search)] * 6
         if section == 0:
             where.append('section_id IS NULL')
         elif section:
@@ -194,8 +202,8 @@ class History:
             args.append(int(section))
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
-        args.append(limit)
+        sql += ' ORDER BY ts DESC,id DESC LIMIT ? OFFSET ?'
+        args.extend([limit, max(0, int(offset))])
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()
         return [dict(zip(_COLS, r)) for r in rows]
@@ -313,7 +321,7 @@ class History:
             self.conn.commit()
             return rid
 
-    def parses(self, search='', limit=500, kind=None, section=None):
+    def parses(self, search='', limit=500, kind=None, section=None, offset=0):
         """解析记录（最近的在前）。title 是显示用的名字，orig_title 是原标题。section：None = 不限，0 = 不在分区里的。"""
         sql = ("SELECT id, kind, pkey, COALESCE(NULLIF(custom_title, ''), title), title, platform, uploader, url, info, "
                'count, size, ts, section_id FROM parses')
@@ -332,8 +340,8 @@ class History:
             args.append(int(section))
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
-        args.append(limit)
+        sql += ' ORDER BY ts DESC,id DESC LIMIT ? OFFSET ?'
+        args.extend([limit, max(0, int(offset))])
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()
         return [dict(zip(_PARSE_COLS, r)) for r in rows]

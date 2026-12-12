@@ -9,12 +9,6 @@ if sys.stdout is None or sys.stderr is None:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-if getattr(sys, 'frozen', False):
-    # 打包版：如果在设置里更新过解析内核，优先使用 core_update 文件夹里的新版本
-    from app import core_update
-    core_update.install_override()
-
-
 def selftest(out_path, urls):
     """--selftest 输出文件 链接...：不启动界面，解析链接并把清晰度列表写入文件（排查打包问题用）。"""
     import threading
@@ -63,13 +57,20 @@ def selftest(out_path, urls):
 
 
 if __name__ == '__main__':
+    from app import core_update
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-playback':
+        from app.playback_check import check
+        raise SystemExit(check(sys.argv[2]))
     if len(sys.argv) > 2 and sys.argv[1] == '--selftest':
+        core_update.install_override()
         selftest(sys.argv[2], sys.argv[3:])
     else:
         from app.single_instance import SingleInstance
         instance = SingleInstance()
         try:
             if instance.primary:
+                # 第二次启动只能唤醒主窗口，不能替换正在执行的内核。
+                core_update.install_override()
                 from app.gui import run
                 run(instance)
         finally:

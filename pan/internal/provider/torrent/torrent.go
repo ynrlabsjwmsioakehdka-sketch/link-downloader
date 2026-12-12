@@ -458,7 +458,11 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	for i, f := range info.UpvertedFiles() {
 		index[strings.Join(f.BestPath(), "/")] = i
 	}
+	// torrent v1.64.0 的文件客户端 Close 仅清空完成表。Drop 后后台哈希仍可能
+	// 访问该表，提前清空会让 MarkComplete 读到空区间。每次下载独占纯内存表，
+	// 由最后一次引用释放，文件仍由下方 Drop 关闭。升级依赖时复核这一约定。
 	st := storage.NewFileOpts(storage.NewFileClientOpts{
+		PieceCompletion: storage.NewMapPieceCompletion(),
 		ClientBaseDir:   baseDir,
 		TorrentDirMaker: func(base string, _ *metainfo.Info, _ metainfo.Hash) string { return base },
 		FilePathMaker: func(o storage.FilePathMakerOpts) string {
@@ -468,7 +472,6 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 		KeepFileModes: true, // 下好的文件不要设成只读
 		Logger:        quietLogger(),
 	})
-	defer st.Close()
 
 	// 打开分享时取元数据加进去的同一个种子（或者上次没关干净的）：先去掉，换上这个任务的存储位置
 	if old, ok := cl.Torrent(ih); ok {

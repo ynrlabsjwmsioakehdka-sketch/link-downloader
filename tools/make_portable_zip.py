@@ -1,6 +1,6 @@
-"""打包.bat 的最后一步：把 dist\\链接解析下载器 打成免安装版 zip（dist\\installer\\LinkDownloader-版本-windows.zip）。
+"""打包.bat 的最后一步：把 dist\\万象下载器 打成免安装版 zip（dist\\installer\\WanxiangDownloader-版本-windows.zip）。
 
-zip 里只能有程序文件。设置、登录信息、下载历史、日志、头像这类个人数据从 2.1 起都放在 %APPDATA%\\VideoDownloader，
+zip 里只能有程序文件。设置、登录信息、下载历史、日志、头像这类个人数据从 2.1 起都放在 %APPDATA%\\WanxiangDownloader，
 程序文件夹里本来不该有；万一有（比如手动拷进去过），这里会列出来并且不生成 zip，免得发布出去。
 
 用法：.venv\\Scripts\\python.exe tools\\make_portable_zip.py
@@ -11,8 +11,8 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FOLDER_NAME = '链接解析下载器'
-EXE_NAME = 'LinkDownloader.exe'          # exe 用英文名（中文 exe 名在部分电脑上一启动就闪退，见 build.spec）
+FOLDER_NAME = '万象下载器'
+EXE_NAME = 'WanxiangDownloader.exe'          # exe 用英文名（中文 exe 名在部分电脑上一启动就闪退，见 build.spec）
 OLD_EXE_NAME = FOLDER_NAME + '.exe'      # 2.7.0 及以前的 exe 名，不能再打进 zip
 
 # 个人数据：文件名 / 文件夹名（不区分大小写）
@@ -68,7 +68,7 @@ def main():
         for h in hits:
             print('  ' + h)
         return 1
-    out = os.path.join(ROOT, 'dist', 'installer', f'LinkDownloader-{version()}-windows.zip')
+    out = os.path.join(ROOT, 'dist', 'installer', f'WanxiangDownloader-{version()}-windows.zip')
     make_zip(folder, out)
     print(f'免安装版：{os.path.relpath(out, ROOT)}（{os.path.getsize(out) / 1048576:.0f} MB）')
     return 0

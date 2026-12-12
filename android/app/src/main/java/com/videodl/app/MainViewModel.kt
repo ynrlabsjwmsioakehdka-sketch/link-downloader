@@ -38,7 +38,8 @@ data class Episode(val index: Int, val url: String, val title: String, val durat
 data class EpisodeSource(val key: String, val label: String, val count: Int)
 data class HistoryRecord(val id: Long, val title: String, val platform: String, val quality: String, val uri: String,
                          val size: Long, val ts: Double, val url: String, val exists: Boolean,
-                         val sectionId: Long = -1, val origTitle: String = "")
+                         val sectionId: Long = -1, val origTitle: String = "",
+                         val uploader: String = "", val caption: String = "", val count: Int = 0, val label: String = "")
 
 /** 分区（和电脑版共用 app/history.py）：icon 是图标名，如 "star"、"brand_bilibili"。
  *  kind：video 视频分区（放下载好的视频）/ pan 网盘分区（放网盘分享的解析记录） */
@@ -53,6 +54,7 @@ data class ParseRecord(val id: Long, val kind: String, val title: String, val or
                        val url: String, val info: String, val ts: Double, val sectionId: Long)
 
 class VideoItem(val id: Long, val url: String) {
+    var parseRevision = 0L
     var state by mutableStateOf("parsing")        // parsing / ok / error
     var title by mutableStateOf(url)
     var platform by mutableStateOf("")
@@ -66,6 +68,9 @@ class VideoItem(val id: Long, val url: String) {
     var subs by mutableStateOf(listOf<String>())
     var history by mutableStateOf(listOf<HistoryHit>())
     var collection by mutableStateOf<CollectionInfo?>(null)
+    var article by mutableStateOf(false)
+    var caption by mutableStateOf("")
+    var materialWarning by mutableStateOf("")
     var gallery by mutableStateOf("")              // 图文帖：「17 张图片」（空 = 视频）
     var danmaku by mutableStateOf(false)           // B站 视频有弹幕（可以生成弹幕版）
     var commentCount by mutableStateOf(0)          // B站显示的评论数（可以抓取评论区）
@@ -174,6 +179,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 显示功能说明（设置 → 个人与外观）：关掉后解释功能的小字不显示 */
     var showTips by mutableStateOf(true)
         private set
+    var detectClipboard by mutableStateOf(true)
+        private set
+    var dismissedClipboard = -1L
+    var suppressClipboardOnce = false
+    var shareSequence by mutableIntStateOf(0)
+        private set
     var checkAppUpdate by mutableStateOf(true)
         private set
     var appRelease by mutableStateOf<AppRelease?>(null)        // 查到的新版本
@@ -194,7 +205,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val ids = AtomicLong(1)
     val cloud = CloudModel(this, app)              // 谷歌云盘备份
-    private val parseSlots = Semaphore(3)
+    private val parserCount = 3
+    private val parseSlots = Semaphore(parserCount)
+    private var trimJob: kotlinx.coroutines.Job? = null
+
+    /** A trim runs only between parses. A queued or retryable task owns the
+     * key that was selected at enqueue time, even if its card was re-parsed. */
+    private fun trimCacheSoon() {
+        trimJob?.cancel()
+        trimJob = viewModelScope.launch {
+            delay(500)
+            var acquired = 0
+            try {
+                repeat(parserCount) { parseSlots.acquire(); acquired++ }
+                val keys = buildSet {
+                    items.forEach { item ->
+                        add(item.key)
+                        item.sheet?.optString("key")?.let { add(it) }
+                    }
+                    tasks.filter { it.status != "done" }.forEach { add(it.sourceKey) }
+                    episodeSheet?.let { add(it.key) }
+                    coverItem?.let { add(it.key) }
+                }
+                withContext(Dispatchers.IO) { PyBridge.trimCache(keys) }
+            } finally { repeat(acquired) { parseSlots.release() } }
+        }
+    }
 
     init {
         wantSubs = prefs.getBoolean("want_subs", true)
@@ -216,6 +252,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         autoCoreUpdate = prefs.getBoolean("auto_core_update", true)
         coreChannel = if (prefs.getString("core_channel", "stable") == "nightly") "nightly" else "stable"
         showTips = prefs.getBoolean("show_tips", true)
+        detectClipboard = prefs.getBoolean("detect_clipboard", true)
         checkAppUpdate = prefs.getBoolean("check_app_update", true)
         newGreeting()
         DownloadRepo.attach(app)
@@ -233,6 +270,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.Main) { avatar = a }
         }
         viewModelScope.launch(Dispatchers.IO) {
+            LocalFiles.sweep(getApplication())
             PyBridge.init(getApplication())      // 第一次启动要解压 Python 运行环境，稍慢
             runCatching { PyBridge.setCodecPref(codecPref) }
             runCatching { PyBridge.setShowHdr(showHdr) }
@@ -314,14 +352,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetCore() {
+        if (coreBusy) { toast("内核更新中，请稍后再试"); return }
+        coreBusy = true
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { PyBridge.coreReset() }
+            val result = runCatching { PyBridge.coreReset() }
             val info = runCatching { PyBridge.coreInfo() }.getOrNull()
             withContext(Dispatchers.Main) {
+                coreBusy = false
+                if (result.isFailure) { toast("恢复失败，请稍后再试"); return@withContext }
+                changeAutoCoreUpdate(false)
                 if (info != null) coreInfo = coreInfoOf(info)
-                val restart = coreInfo?.active == true
-                coreStatus = if (restart) "已恢复为内置版本，重启 App 后生效" else ""
-                toast("已恢复为内置版本" + if (restart) "，重启 App 后生效" else "")
+                coreNew = ""
+                coreStatus = "已关闭自动下载，重启后使用内置版本"
+                toast(coreStatus)
             }
         }
     }
@@ -335,6 +378,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun changeShowTips(on: Boolean) {
         showTips = on
         prefs.edit().putBoolean("show_tips", on).apply()
+    }
+
+    fun changeClipboard(on: Boolean) {
+        detectClipboard = on
+        suppressClipboardOnce = false
+        dismissedClipboard = -1L
+        prefs.edit().putBoolean("detect_clipboard", on).apply()
+    }
+
+    fun homeShown() { homeRequest = 0 }
+
+    fun receiveShare() {
+        // Suppress stale clipboard prompts when a share opens the activity.
+        suppressClipboardOnce = true
+        shareSequence++
+        viewer = null
+        coverItem = null
+        episodeSheet = null
+        homeRequest++
     }
 
     /** 解析失败、报错像是内核过期了：马上查一次有没有新内核（每次启动最多一次） */
@@ -420,7 +482,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val v = r.optString("version")
                 when {
                     !r.optBoolean("ok") -> if (manual) appCheckStatus = "检查失败：" + r.optString("error")
-                    v.isEmpty() -> if (manual) appCheckStatus = "已经是最新版本"
+                    v.isEmpty() -> if (manual) appCheckStatus = r.optString("message").ifBlank { "已经是最新版本" }
                     else -> {
                         val secs = r.optJSONArray("sections")?.let { a ->
                             List(a.length()) { i ->
@@ -823,7 +885,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun awaitReady() { while (!ready) delay(100) }
+    internal suspend fun awaitReady() { while (!ready) delay(100) }
 
     // ------------------------------------------------------------ B站登录
 
@@ -870,7 +932,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun submit(text: String) {
         viewModelScope.launch(Dispatchers.IO) {
             awaitReady()
-            val urls0 = PyBridge.extractUrls(text)
+            val urls0 = runCatching { PyBridge.extractUrls(text) }.getOrElse {
+                withContext(Dispatchers.Main) { toast("无法读取分享内容，请重新粘贴链接") }
+                return@launch
+            }
             val urls = urls0.filter { !PanModel.isPanUrl(it) && !TgModel.isTgUrl(it) }
             val hasPan = PanModel.hasPanLink(text)
             val hasTg = TgModel.hasTgLink(text)
@@ -889,6 +954,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (fresh) {        // 新的一批：清掉之前的解析结果（下载不受影响）
                     items.clear()
+                    trimCacheSoon()
                     pan.clear()
                     tg.clear()
                     fresh = false
@@ -905,12 +971,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun submitUrls(urls: List<String>, fromCollection: Boolean = false, autoRes: Int? = null, quiet: Boolean = false): Int {
         if (fresh && urls.isNotEmpty()) {       // 新的一批：清掉之前的解析结果（下载不受影响）
             items.clear()
+            trimCacheSoon()
             pan.clear()
             tg.clear()
             fresh = false
         }
-        val known = items.map { it.url }.toSet()
-        val fresh = urls.filter { it !in known }
+        val known = items.mapTo(HashSet()) { workKey(it.url) }
+        val fresh = urls.filter { known.add(workKey(it)) }
         // 新解析的放在最上面；一次加入多个时保持原来的先后顺序
         fresh.forEachIndexed { i, url ->
             VideoItem(ids.getAndIncrement(), url).also {
@@ -932,12 +999,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         item.state = "parsing"
         item.error = ""
         item.outdated = false
+        val revision = ++item.parseRevision
         viewModelScope.launch(Dispatchers.IO) {
-            val r: JSONObject = parseSlots.withPermit {
-                runCatching { PyBridge.parse(item.url, !item.fromCollection) }
+            parseSlots.withPermit {
+                val r = runCatching { PyBridge.parse(item.url, !item.fromCollection).also(::checkSavedUris) }
                     .getOrElse { JSONObject().put("error", it.message ?: "解析出错") }
+                withContext(Dispatchers.Main) {
+                    if (item.parseRevision == revision && item in items) applyParse(item, r)
+                }
             }
-            withContext(Dispatchers.Main) { applyParse(item, r) }
+        }
+    }
+
+    // Resolve MediaStore entries before handing results to Compose, including multi-video results.
+    private fun checkSavedUris(row: JSONObject) {
+        row.optJSONArray("videos")?.let { videos ->
+            for (i in 0 until videos.length()) videos.optJSONObject(i)?.let(::checkSavedUris)
+        }
+        row.optJSONArray("history")?.let { hits ->
+            for (i in hits.length() - 1 downTo 0) {
+                if (!uriExists(hits.getJSONObject(i).optString("uri"))) hits.remove(i)
+            }
         }
     }
 
@@ -1008,12 +1090,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 o.optInt("res"), o.optInt("streams", 1))
         }
         item.danmaku = r.optBoolean("danmaku")
+        item.article = r.optBoolean("article")
+        item.caption = r.optString("caption")
+        item.materialWarning = r.optString("materialWarning")
         item.gallery = r.optString("gallery")
         item.commentCount = r.optInt("comment_count")
         item.subs = r.optJSONArray("subs")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
         item.history = r.optJSONArray("history")?.let { a ->
             List(a.length()) { a.getJSONObject(it).let { h -> HistoryHit(h.getString("quality"), h.getString("uri"), h.getDouble("ts")) } }
-        }?.filter { uriExists(it.uri) } ?: emptyList()
+        } ?: emptyList()
         item.collection = r.optJSONObject("collection")?.let {
             CollectionInfo(it.getString("kind"), it.optString("title"), it.optInt("current", -1), it.optInt("count", -1))
         }
@@ -1036,11 +1121,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun remove(item: VideoItem) {
         items.remove(item)
+        trimCacheSoon()
         if (items.isEmpty() && pan.shares.isEmpty() && tg.shares.isEmpty()) { fresh = false; refreshGreeting(force = true) }
     }
 
     fun clearItems() {
         items.clear()
+        trimCacheSoon()
         pan.clear()
         tg.clear()
         fresh = false
@@ -1174,7 +1261,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retry(task: DownloadTask) = DownloadRepo.retry(task)
     fun cancel(task: DownloadTask) = DownloadRepo.cancel(task)
-    fun removeTask(task: DownloadTask) = DownloadRepo.remove(task)
+    fun removeTask(task: DownloadTask) {
+        DownloadRepo.remove(task)
+        trimCacheSoon()
+    }
 
     private fun onDownloaded(task: DownloadTask) {
         val uri = task.savedUri?.toString() ?: return
@@ -1183,11 +1273,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         task.item.history = listOf(HistoryHit(q, uri, System.currentTimeMillis() / 1000.0)) +
             task.item.history.filter { it.quality != q }
         loadHistory()
+        refreshLibrary()
+        trimCacheSoon()
     }
 
     // ------------------------------------------------------------ 历史
     // 历史记录页默认是「解析记录」（视频和网盘分享都记，点一下重新解析）；「已下载的视频」是下载记录。
     // 侧边栏：视频分区里是下载好的视频，网盘分区里是网盘分享的解析记录，「最近下载」只放下载好的视频。
+
+    var viewer by mutableStateOf<HistoryRecord?>(null)
+    var libraryRevision by mutableIntStateOf(0)
+        private set
+    fun refreshLibrary() { libraryRevision++ }
+
+    fun viewSaved(item: VideoItem, uri: String, quality: String) {
+        viewer = HistoryRecord(-1, item.title, item.platform, quality, uri, 0, 0.0, item.url, true,
+            uploader = item.uploader, caption = item.caption)
+    }
+
+    fun viewTask(task: DownloadTask) {
+        task.savedUri?.let {
+            val quality = task.savedTag + if (task.burned) DownloadTask.DANMAKU_SUFFIX else ""
+            viewer = HistoryRecord(-1, task.title, task.platform, quality, it.toString(), task.total, 0.0,
+                task.item.url, true, uploader = task.uploader, caption = task.caption)
+        }
+    }
+
+    /** 不信任外部 Intent 中的文件地址，只打开已登记在本机下载历史里的那条记录。 */
+    fun openSavedNotification(uri: String) {
+        viewModelScope.launch {
+            awaitReady()
+            val hit = withContext(Dispatchers.IO) {
+                runCatching { parseRecords(PyBridge.libraryItem(uri), check = false).firstOrNull() }.getOrNull()
+            }
+            if (hit != null) viewer = hit else toast("这条记录已移除，请在素材库中查看")
+        }
+    }
+
+    internal suspend fun libraryPage(search: String, platform: String, type: String, page: Int): LibraryPage =
+        withContext(Dispatchers.IO) {
+            awaitReady()
+            val data = PyBridge.libraryPage(search, platform, type, page * LIBRARY_PAGE_SIZE)
+            fun options(key: String) = data.getJSONArray(key).let { a -> List(a.length()) { a.getString(it) } }
+            LibraryPage(parseRecords(data.getJSONArray("rows"), check = false),
+                options("platforms"), options("types"), data.getInt("total"))
+        }
+
+    private var historyJob: kotlinx.coroutines.Job? = null
+    private var searchJob: kotlinx.coroutines.Job? = null
+
+    var historyPage by mutableIntStateOf(0)
+        private set
+    var historyHasNext by mutableStateOf(false)
+        private set
+    var historyBusy by mutableStateOf(false)
+        private set
+    private var historyFilter = emptyList<Any>()
+
+    fun loadHistory(search: String = historySearch, delta: Int = 0) {
+        viewModelScope.launch {
+            if (delta != 0 && historyBusy) return@launch
+            val filter = listOf(search, historyMode, historySection, historyKind)
+            val page = if (filter == historyFilter) (historyPage + delta).coerceAtLeast(0) else 0
+            historyFilter = filter
+            historyJob?.cancel()
+            historyBusy = true
+            historyJob = launch(Dispatchers.IO) { loadHistoryInBackground(search, page) }
+        }
+    }
 
     var historySearch by mutableStateOf("")
     /** parses 解析记录 / downloads 下载好的视频 */
@@ -1216,11 +1369,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var movingParse by mutableStateOf<ParseRecord?>(null)
     var sectionEditor by mutableStateOf<SectionEdit?>(null)
 
-    private fun parseRecords(arr: org.json.JSONArray) = List(arr.length()) { i -> arr.getJSONObject(i).let {
+    private fun parseRecords(arr: org.json.JSONArray, check: Boolean = true) = List(arr.length()) { i -> arr.getJSONObject(i).let {
         val uri = it.optString("filepath")
         HistoryRecord(it.getLong("id"), it.optString("title"), it.optString("platform"), it.optString("quality"),
-            uri, it.optLong("size"), it.optDouble("ts"), it.optString("url"), uriExists(uri),
-            if (it.isNull("section_id")) -1 else it.optLong("section_id", -1), it.optString("orig_title"))
+            uri, it.optLong("size"), it.optDouble("ts"), it.optString("url"), !check || uriExists(uri),
+            if (it.isNull("section_id")) -1 else it.optLong("section_id", -1), it.optString("orig_title"),
+            it.optString("uploader"), it.optString("caption"), it.optInt("count"), it.optString("label"))
     } }
 
     private fun parseParses(arr: org.json.JSONArray) = List(arr.length()) { i -> arr.getJSONObject(i).let {
@@ -1228,38 +1382,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             it.optString("url"), it.optString("info"), it.optDouble("ts"), if (it.isNull("section_id")) -1 else it.optLong("section_id", -1))
     } }
 
-    fun loadHistory(search: String = historySearch) {
-        viewModelScope.launch(Dispatchers.IO) {
-            awaitReady()
-            val downloads = historyMode == "downloads"
-            val list = if (downloads) runCatching { parseRecords(PyBridge.historyList(search, historySection)) }.getOrNull() else null
-            val pl = if (!downloads) runCatching { parseParses(PyBridge.parseList(search, if (historySection >= 0) "" else historyKind,
-                historySection)) }.getOrNull() else null
-            val recentList = runCatching { parseRecords(PyBridge.historyList("", -1)).take(40) }.getOrNull()
-            val secs = runCatching { PyBridge.sections() }.getOrNull()?.let { a ->
-                List(a.length()) { i -> a.getJSONObject(i).let {
-                    Section(it.getLong("id"), it.optString("name"), it.optString("icon"), it.optInt("builtin") == 1, it.optInt("count"),
-                        it.optString("kind", "video"), it.optInt("hidden") == 1)
-                } }
+    private suspend fun loadHistoryInBackground(search: String, page: Int) {
+        awaitReady()
+        delay(100)
+        val downloads = historyMode == "downloads"
+        val limit = LIBRARY_PAGE_SIZE
+        val list = if (downloads) runCatching {
+            parseRecords(PyBridge.historyList(search, historySection, limit + 1, page * limit))
+        }.getOrNull() else null
+        val pl = if (!downloads) runCatching { parseParses(PyBridge.parseList(search, if (historySection >= 0) "" else historyKind,
+            historySection, limit + 1, page * limit)) }.getOrNull() else null
+        val recentList = runCatching { parseRecords(PyBridge.historyList("", -1, limit = 40)) }.getOrNull()
+        val secs = runCatching { PyBridge.sections() }.getOrNull()?.let { a ->
+            List(a.length()) { i -> a.getJSONObject(i).let {
+                Section(it.getLong("id"), it.optString("name"), it.optString("icon"), it.optInt("builtin") == 1, it.optInt("count"),
+                    it.optString("kind", "video"), it.optInt("hidden") == 1)
+            } }
+        }
+        val c = runCatching { PyBridge.parseCounts() }.getOrNull()
+        withContext(Dispatchers.Main) {
+            historyBusy = false
+            val resultSize = list?.size ?: pl?.size
+            if (resultSize == null) {
+                toast("历史记录读取失败，请重试")
+                return@withContext
             }
-            val c = runCatching { PyBridge.parseCounts() }.getOrNull()
-            withContext(Dispatchers.Main) {
-                list?.let { history.clear(); history.addAll(it) }
-                pl?.let { parses.clear(); parses.addAll(it) }
-                recentList?.let { recent.clear(); recent.addAll(it) }
-                secs?.let { sections = it }
-                c?.let { counts = it }
-                if (historySection >= 0 && sections.none { it.id == historySection }) historySection = -1
+            if (page > 0 && resultSize == 0) {
+                historyPage = 0
+                loadHistory(search)
+                return@withContext
             }
+            historyPage = page
+            historyHasNext = resultSize > limit
+            list?.let { history.clear(); history.addAll(it.take(limit)) }
+            pl?.let { parses.clear(); parses.addAll(it.take(limit)) }
+            recentList?.let { recent.clear(); recent.addAll(it) }
+            secs?.let { sections = it }
+            c?.let { counts = it }
+            if (historySection >= 0 && sections.none { it.id == historySection }) historySection = -1
         }
     }
 
     fun search(q: String) {
         searchQuery = q
-        viewModelScope.launch(Dispatchers.IO) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
             awaitReady()
+            delay(120)
             val pl = runCatching { parseParses(PyBridge.parseList(q.trim(), "", -1, if (q.isBlank()) 30 else 60)) }.getOrNull()
-            val list = if (q.isBlank()) emptyList() else runCatching { parseRecords(PyBridge.historyList(q.trim(), -1)).take(60) }.getOrNull()
+            val list = if (q.isBlank()) emptyList() else runCatching { parseRecords(PyBridge.historyList(q.trim(), -1, limit = 60)) }.getOrNull()
             withContext(Dispatchers.Main) {
                 if (searchQuery == q) {
                     pl?.let { searchParses.clear(); searchParses.addAll(it) }
@@ -1271,8 +1442,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 历史记录、分区改动后：刷新历史页、侧边栏和搜索结果 */
     private fun afterChange() {
-        loadHistory()
-        search(searchQuery)
+        viewModelScope.launch {
+            loadHistory()
+            search(searchQuery)
+            refreshLibrary()
+        }
     }
 
     /** 解析成功后刷新（记录是在解析的同时写进去的） */
@@ -1300,7 +1474,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteHistory(rec: HistoryRecord) {
-        viewModelScope.launch(Dispatchers.IO) { PyBridge.historyDelete(rec.id); afterChange() }
+        viewModelScope.launch(Dispatchers.IO) { PyBridge.historyDelete(rec.id); LocalFiles.forget(getApplication(), rec.uri); afterChange() }
     }
 
     /** 清空：下载记录，或者解析记录（全部 / 只清一类） */
@@ -1308,7 +1482,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val downloads = historyMode == "downloads"
         val kind = historyKind
         viewModelScope.launch(Dispatchers.IO) {
-            if (downloads) PyBridge.historyClear() else PyBridge.parseClear(kind)
+            if (downloads) {
+                val old = PyBridge.historyClear()
+                for (i in 0 until old.length()) LocalFiles.forget(getApplication(), old.getString(i))
+            } else PyBridge.parseClear(kind)
             afterChange()
         }
     }
@@ -1398,7 +1575,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return runCatching {
             getApplication<Application>().contentResolver.query(Uri.parse(uri), arrayOf("_id"), null, null, null)
                 ?.use { it.count > 0 } ?: false
-        }.getOrDefault(false)
+        }.getOrDefault(false) || LocalFiles.remaining(getApplication(), uri)
     }
 
     /** 网盘分享、网盘下载、网盘账号（引擎在这里启动） */
@@ -1413,6 +1590,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun openTelegramLinks(links: List<org.json.JSONObject>) {
         if (fresh) {
             items.clear()
+            trimCacheSoon()
             pan.clear()
             tg.clear()
             fresh = false
@@ -1504,7 +1682,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         job.result = res
                         job.frac = 1f
                         rememberComments(listOf(commentKey(job.url), r.optString("key")), res)
-                        if (!job.shown) { toast("「${res.title.take(16)}」的评论已保存，在「下载/链接解析下载器/评论」"); job.shown = true }
+                        if (!job.shown) { toast("「${res.title.take(16)}」的评论已保存，在「下载/WanxiangDownloader/评论」"); job.shown = true }
                     }
                     else -> {
                         job.error = r.optString("error").ifEmpty { "保存文件失败：" + (saved?.exceptionOrNull()?.message ?: "") }

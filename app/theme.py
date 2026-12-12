@@ -91,7 +91,7 @@ PLATFORM_COLORS = {
     'X': '#6b7280', 'TikTok': '#fe2c55', '微博': '#e6162d', '小红书': '#ff2442', 'Instagram': '#c13584',
     'Vimeo': '#1ab7ea', 'Facebook': '#1877f2', 'Twitch': '#9146ff', '西瓜视频': '#ff3b30',
     '百度网盘': '#06a7ff', '夸克网盘': '#4f6bf6', '123云盘': '#5a7cfa', 'Mega': '#d9272e', 'Telegram': '#2aabee',
-    'BT 种子': '#3fa34d',
+    'BT 种子': '#3fa34d', '微信公众号': '#07b467', '微信视频号': '#ed8b38', '豆包': '#5982ed',
 }
 
 # 任务状态 → 颜色令牌
@@ -256,7 +256,7 @@ def _palette():
 # ---------------------------------------------------------------- 样式表用的小图标
 
 def _make_icons():
-    d = os.path.join(tempfile.gettempdir(), 'video_downloader_theme')
+    d = os.path.join(tempfile.gettempdir(), 'wanxiang_downloader_theme')
     os.makedirs(d, exist_ok=True)
     tag = 'd' if _state['dark'] else 'l'
     paths = {}

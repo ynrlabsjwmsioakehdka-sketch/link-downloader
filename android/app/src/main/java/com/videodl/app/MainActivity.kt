@@ -66,7 +66,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-const val GITHUB_URL = "https://github.com/MoyerZhang-Claude/link-downloader"
+const val GITHUB_URL = BuildConfig.GITHUB_URL
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -77,13 +77,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleShare(intent)
+        if (savedInstanceState == null) handleShare(intent)
         // 安卓 13+ 需要用户允许，才能在通知栏显示下载进度
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         setContent { App(vm, this) }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) releaseCovers()
     }
 
     override fun onResume() {
@@ -98,22 +103,31 @@ class MainActivity : ComponentActivity() {
         handleShare(intent)
     }
 
-    /** 在抖音 / B站、网盘等 App 里「分享 → 链接解析下载器」：直接开始解析。
+    /** 在抖音 / B站、网盘等 App 里「分享 → 万象下载器」：直接开始解析。
      *  点网页里的磁力链接、在文件管理里点种子文件（选本应用打开）：交给 BT 下载。 */
     private fun handleShare(intent: Intent?) {
+        if (intent?.action == LocalFiles.PREVIEW) {
+            intent.getStringExtra("saved")?.let(vm::openSavedNotification)
+            intent.removeExtra("saved")
+            return
+        }
         if (intent?.action == Intent.ACTION_VIEW) {
             val data = intent.data ?: return
             if (data.scheme.equals("magnet", ignoreCase = true)) vm.submit(data.toString()) else vm.openTorrentFile(data)
             return
         }
         if (intent?.action == Intent.ACTION_SEND) {
+            // Consume once. A later rotation or task relaunch must not replay this share.
+            setIntent(Intent(this, MainActivity::class.java))
+            vm.receiveShare()
             val stream = androidx.core.content.IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-            val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val text = runCatching { intent.sharedText() }.getOrDefault("")
             when {
                 // 图片：打开头像编辑（清单里没有登记图片分享，不会出现在系统分享菜单里，只响应直接发给本应用的图片）
                 stream != null && intent.type?.startsWith("image/") == true -> vm.openAvatarImage(stream)
-                stream != null -> vm.handleSharedFile(stream)      // 分享的是文件：cookies 就导入，否则提取里面的链接
-                text != null -> vm.submit(text)
+                text.isNotBlank() -> vm.submit(text)
+                stream?.scheme == "content" -> vm.handleSharedFile(stream)
+                else -> vm.toast("分享内容中没有可读取的文字或链接")
             }
         }
     }
@@ -159,7 +173,7 @@ private fun fmtAgo(ts: Double): String {
 
 private fun clipboardText(ctx: Context): String {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    return cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+    return runCatching { cm.primaryClip.plainText() }.getOrDefault("")
 }
 
 // ================================================================ 整体框架
@@ -174,8 +188,14 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
     }
     VdTheme(vm.themeMode, vm.darkOled, vm.fontScale / 100f) { CompositionLocalProvider(LocalShowTips provides vm.showTips) {
         var page by rememberSaveable { mutableStateOf("home") }
-        LaunchedEffect(vm.homeRequest) { if (vm.homeRequest > 0) page = "home" }
         val drawer = rememberDrawerState(DrawerValue.Closed)
+        LaunchedEffect(vm.homeRequest) {
+            if (vm.homeRequest > 0) {
+                page = "home"
+                drawer.close()
+                vm.homeShown()
+            }
+        }
         val scope = rememberCoroutineScope()
         val focus = remember { FocusRequester() }
         fun go(p: String) {
@@ -208,6 +228,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
             Box(Modifier.fillMaxSize().background(P.bg)) {
                 when (page) {
                     "tasks" -> TasksScreen(vm) { page = "home" }
+                    "library" -> LibraryScreen(vm, { page = "home" }, goHome)
                     "history" -> HistoryScreen(vm, { page = "home" }, goHome)
                     "search" -> SearchScreen(vm, { page = "home" }, openSection, goHome)
                     "settings" -> SettingsScreen(vm, chooseAvatar) { page = "home" }
@@ -218,6 +239,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
                 }
             }
         }
+        vm.viewer?.let { entry -> key(entry.uri) { OfflineViewer(entry) { vm.viewer = null } } }
         vm.avatarEdit?.let { AvatarEditorScreen(it, onCancel = { vm.avatarEdit = null }, onPickOther = chooseAvatar,
             onSave = vm::saveAvatar) }
         vm.episodeSheet?.let { EpisodeDialog(it, vm) }
@@ -251,21 +273,22 @@ private fun Drawer(vm: MainViewModel, page: String, onNavigate: (String) -> Unit
             Row(Modifier.fillMaxWidth().height(72.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spark(26.dp)
                 Spacer(Modifier.width(10.dp))
-                Text("链接解析下载器", fontFamily = Serif, fontSize = 26.sp, color = P.text, maxLines = 1, modifier = Modifier.weight(1f))
+                Text("万象下载器", fontFamily = Serif, fontSize = 26.sp, color = P.text, maxLines = 1, modifier = Modifier.weight(1f))
                 RoundIcon(LineIcons.Search, { onNavigate("search") }, size = 46.dp, iconSize = 24.dp, tint = P.text)
             }
             LazyColumn(Modifier.weight(1f)) {
                 item {
                     val active = vm.tasks.count { it.active } + PanEngine.activeCount
                     DrawerItem(LineIcons.Download, "下载", page == "tasks", if (active > 0) "$active" else "") { onNavigate("tasks") }
+                    DrawerItem(LineIcons.Book, "素材库", page == "library") { onNavigate("library") }
                     DrawerItem(LineIcons.Clock, "历史记录", page == "history" && vm.historySection < 0 && vm.historyMode == "parses") {
                         vm.showSection(-1); onNavigate("history")
                     }
                     DrawerItem(LineIcons.Settings, "设置", page == "settings") { onNavigate("settings") }
                     Box(Modifier.padding(vertical = 12.dp).fillMaxWidth().height(1.dp).background(P.border))
                 }
-                // 视频分区：下载好的视频；网盘分区：网盘分享的解析记录（点开后点一下就重新解析）
-                for ((kind, title) in listOf("video" to "视频分区", "pan" to "网盘分区")) {
+                // 素材分区：已下载素材；网盘分区：网盘分享的解析记录（点开后点一下就重新解析）
+                for ((kind, title) in listOf("video" to "素材分区", "pan" to "网盘分区")) {
                     item(key = "head-$kind") {
                         Row(Modifier.padding(start = 10.dp, top = if (kind == "pan") 12.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text3, modifier = Modifier.weight(1f))
@@ -283,7 +306,7 @@ private fun Drawer(vm: MainViewModel, page: String, onNavigate: (String) -> Unit
                 item {
                     Text("最近下载", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text3,
                         modifier = Modifier.padding(start = 10.dp, top = 18.dp, bottom = 6.dp))
-                    if (vm.recent.isEmpty() && LocalShowTips.current) Text("下载好的视频会出现在这里", fontSize = 14.sp, color = P.text4,
+                    if (vm.recent.isEmpty() && LocalShowTips.current) Text("已下载素材会出现在这里", fontSize = 14.sp, color = P.text4,
                         modifier = Modifier.padding(10.dp))
                 }
                 items(vm.recent, key = { "r${it.id}" }) { h -> RecentRow(h, vm, goHome) }
@@ -309,7 +332,7 @@ private fun DrawerItem(icon: androidx.compose.ui.graphics.vector.ImageVector, te
         verticalAlignment = Alignment.CenterVertically) {
         LIcon(icon, P.text, 22.dp)
         Spacer(Modifier.width(16.dp))
-        Text(text, fontSize = 17.sp, color = P.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(text, fontSize = 17.sp, color = P.text, modifier = Modifier.weight(1f))
         if (badge.isNotEmpty()) Text(badge, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.clip(CircleShape).background(P.brand).padding(horizontal = 8.dp, vertical = 1.dp))
         else if (trailing.isNotEmpty()) Text(trailing, color = P.text4, fontSize = 14.sp)
@@ -337,16 +360,16 @@ private fun RecentRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) {
 }
 
 private fun openRecord(ctx: Context, h: HistoryRecord, vm: MainViewModel) {
-    if (h.exists) openUri(ctx, Uri.parse(h.uri), "video/*", vm)
+    if (h.exists) vm.viewer = h
     else vm.toast("文件已被删除，可以长按选「重新解析」再下载一次")
 }
 
 /** 一条下载记录的菜单（侧边栏、历史记录、搜索通用） */
 @Composable
-private fun RecordMenu(h: HistoryRecord, vm: MainViewModel, expanded: Boolean, onDismiss: () -> Unit, goHome: () -> Unit) {
+internal fun RecordMenu(h: HistoryRecord, vm: MainViewModel, expanded: Boolean, onDismiss: () -> Unit, goHome: () -> Unit) {
     val ctx = LocalContext.current
     DropdownMenu(expanded, onDismiss, containerColor = P.surface, shape = RoundedCornerShape(14.dp)) {
-        if (h.exists) MenuItem(LineIcons.PlayCircle, "打开") { onDismiss(); openUri(ctx, Uri.parse(h.uri), "video/*", vm) }
+        if (h.exists) MenuItem(LineIcons.PlayCircle, "打开") { onDismiss(); vm.viewer = h }
         MenuItem(LineIcons.Edit, "重命名") { onDismiss(); vm.renaming = h }
         MenuItem(LineIcons.FolderMove, "移至分区") { onDismiss(); vm.moving = h }
         if (h.url.isNotEmpty()) MenuItem(LineIcons.Refresh, "重新解析") { onDismiss(); vm.submitUrls(listOf(h.url)); goHome() }
@@ -379,6 +402,17 @@ private fun HomeScreen(vm: MainViewModel, focus: FocusRequester, openDrawer: () 
                     textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 4.dp).clip(CircleShape)
                         .background(P.brand).widthIn(min = 16.dp).padding(horizontal = 4.dp))
+            }
+        }
+        ForegroundClipboard(vm) { parse, dismiss ->
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 4.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp)).background(P.subtle).padding(start = 14.dp, end = 3.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                LIcon(LineIcons.Clipboard, P.text2, 17.dp)
+                Text("剪贴板有新链接", color = P.text2, fontSize = 13.sp,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+                TextButton(onClick = parse) { Text("解析", color = P.accent) }
+                RoundIcon(LineIcons.X, dismiss, size = 40.dp, iconSize = 16.dp)
             }
         }
         // 有新版本：不弹窗打断，只在这里放一条小提示，点开才显示更新窗口
@@ -430,7 +464,7 @@ private fun ResultList(vm: MainViewModel) {
                     Text("解析结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                     val lists = vm.items.count { it.state == "list" }
                     val videos = vm.items.size - lists
-                    Text(listOfNotNull(if (videos > 0) "$ok / $videos 个视频" else null,
+                    Text(listOfNotNull(if (videos > 0) "$ok / $videos 项素材" else null,
                         if (lists > 0) "$lists 个列表" else null,
                         shares.count { it.provider != "torrent" }.let { n -> if (n > 0) "$n 个网盘分享" else null },
                         shares.count { it.provider == "torrent" }.let { n -> if (n > 0) "$n 个种子" else null },
@@ -691,7 +725,9 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
     val login = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == android.app.Activity.RESULT_OK) vm.onBiliLoggedIn()
     }
-    CardBox(padding = 12.dp) {
+    val saved = item.history.firstOrNull { item.selected in item.options.indices && it.quality == vm.effectiveTag(item) } ?: item.history.firstOrNull()
+    val viewLatest = { saved?.let { vm.viewSaved(item, it.uri, it.quality) }; Unit }
+    CardBox(modifier = if (saved != null) Modifier.clickable(onClick = viewLatest) else Modifier, padding = 12.dp) {
         Row {
             Box(Modifier.size(width = 124.dp, height = 70.dp).clip(RoundedCornerShape(10.dp)).background(P.subtle)
                 .border(1.dp, P.border, RoundedCornerShape(10.dp))
@@ -730,7 +766,14 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                     }
                     else -> Row(verticalAlignment = Alignment.CenterVertically) {
                         PlatformTag(item.platform)
-                        if (item.gallery.isNotEmpty()) { Spacer(Modifier.width(6.dp)); Tag("图文", P.tintInfo, P.info) }
+                        if (item.article || item.gallery.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Tag(when {
+                                item.article -> "文章"
+                                item.platform == "豆包" -> "AI 生图"
+                                else -> "图文"
+                            }, P.tintInfo, P.info)
+                        }
                         Text("  " + listOf(item.uploader, item.gallery.ifEmpty { fmtDuration(item.duration) })
                                 .filter { it.isNotEmpty() }.joinToString(" · "),
                             color = P.text3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -739,11 +782,16 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
             }
         }
         if (item.state == "ok") {
+            if (item.materialWarning.isNotEmpty()) {
+                Text(item.materialWarning, color = P.accent, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            }
             val canComments = (item.platform.startsWith("B站") || item.platform == "YouTube") && commentSupported(item.url)
             val hasChips = item.history.isNotEmpty() || item.subs.isNotEmpty() || item.collection != null || item.danmaku || canComments
             if (hasChips) FlowRow(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (item.history.isNotEmpty()) Tag("✓ 已下载 " + item.history.joinToString("、") { it.quality }, P.tintOk, P.ok)
+                item.history.forEach { hit ->
+                    Tag("✓ 查看 " + hit.quality, P.tintOk, P.ok) { vm.viewSaved(item, hit.uri, hit.quality) }
+                }
                 if (item.subs.isNotEmpty()) Tag("字幕 " + item.subs.joinToString("/"), P.tintInfo, P.info)
                 if (item.danmaku) Tag(if (vm.wantDanmaku) "弹幕版" else "有弹幕", P.tintAccent, P.accent) {
                     vm.toast(if (vm.wantDanmaku) "将生成弹幕版（只保存弹幕版）。不想要可以在输入框的选项里关掉"
@@ -873,8 +921,7 @@ private fun taskDetail(task: DownloadTask) = listOfNotNull(
 /** 嵌在视频卡片里的一行进度 */
 @Composable
 private fun TaskLine(task: DownloadTask, vm: MainViewModel) {
-    val ctx = LocalContext.current
-    Column(Modifier.padding(top = 10.dp)) {
+    Column(Modifier.padding(top = 10.dp).clickable(enabled = task.status == "done") { vm.viewTask(task) }) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(P.border))
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -888,7 +935,7 @@ private fun TaskLine(task: DownloadTask, vm: MainViewModel) {
             when {
                 task.cancellable -> RoundIcon(LineIcons.X, { vm.cancel(task) }, size = 32.dp, iconSize = 17.dp)
                 task.active -> Spacer(Modifier.size(32.dp))
-                task.status == "done" -> RoundIcon(LineIcons.PlayCircle, { task.savedUri?.let { openUri(ctx, it, task.mime, vm) } },
+                task.status == "done" -> RoundIcon(LineIcons.PlayCircle, { vm.viewTask(task) },
                     size = 32.dp, iconSize = 19.dp, tint = P.ok)
                 else -> RoundIcon(LineIcons.Refresh, { vm.retry(task) }, size = 32.dp, iconSize = 17.dp)
             }
@@ -938,8 +985,7 @@ private fun EmptyState(title: String, sub: String) {
 
 @Composable
 private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
-    val ctx = LocalContext.current
-    CardBox(padding = 12.dp) {
+    CardBox(modifier = if (task.status == "done") Modifier.clickable { vm.viewTask(task) } else Modifier, padding = 12.dp) {
         Row {
             Box(Modifier.size(width = 96.dp, height = 54.dp).clip(RoundedCornerShape(8.dp)).background(P.subtle)) {
                 if (task.item.thumbnail.isNotEmpty()) AsyncImage(task.item.thumbnail, null, contentScale = ContentScale.Crop,
@@ -965,8 +1011,8 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
         val (status, color) = taskStatus(task)
         Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                // 图文存在相册（「图片/链接解析下载器」），视频在「下载/链接解析下载器」
-                val where = if (task.item.options.getOrNull(task.optIndex)?.kind == "gallery") "相册「${Storage.FOLDER}」"
+                // 图文存在相册（「图片/WanxiangDownloader」），视频在「下载/WanxiangDownloader」
+                val where = if (task.savedToGallery) "相册「${Storage.FOLDER}」"
                             else "「下载/${Storage.FOLDER}」"
                 Text(status + if (task.status == "done" && task.note.isEmpty()) " · 已保存到$where" else "",
                     color = color, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -985,7 +1031,7 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
                 task.active -> {}
                 task.status == "done" -> {
                     TextButton(onClick = { vm.removeTask(task) }) { Text("移除", color = P.text3) }
-                    PrimaryButton("打开", icon = LineIcons.PlayCircle) { task.savedUri?.let { openUri(ctx, it, task.mime, vm) } }
+                    PrimaryButton("打开", icon = LineIcons.PlayCircle) { vm.viewTask(task) }
                 }
                 else -> {
                     TextButton(onClick = { vm.removeTask(task) }) { Text("移除", color = P.text3) }
@@ -1021,19 +1067,19 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
     val kind = if (downloads) "" else section?.kind ?: vm.historyKind
     val c = vm.counts
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-        TopBar(section?.name ?: if (downloads) "已下载的视频" else "历史记录", back) {
+        TopBar(section?.name ?: if (downloads) "已下载素材" else "历史记录", back) {
             if (section != null) RoundIcon(LineIcons.Edit, { vm.sectionEditor = SectionEdit(section, null, section.kind) }, size = 44.dp, iconSize = 21.dp)
             else if (if (downloads) vm.history.isNotEmpty() else vm.parses.isNotEmpty())
                 RoundIcon(LineIcons.Trash, { confirmClear = true }, size = 44.dp, iconSize = 21.dp)
         }
         SearchField(vm.historySearch, { vm.historySearch = it; vm.loadHistory(it) }, "搜索标题、作者或平台",
             Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth())
-        // 筛选：全部 / 视频 / 网盘 是解析记录，「已下载的视频」是下载记录；选了网盘或已下载后再列出对应的分区
+        // 筛选：全部 / 视频 / 网盘 是解析记录，「已下载素材」是下载记录；选了网盘或已下载后再列出对应的分区
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item { FilterChipRow(LineIcons.List, "全部 ${c.optInt("all")}", !downloads && kind.isEmpty() && section == null) { vm.filterKind("") } }
-            item { FilterChipRow(LineIcons.Film, "视频 ${c.optInt("video")}", !downloads && kind == "video") { vm.filterKind("video") } }
+            item { FilterChipRow(LineIcons.Film, "素材 ${c.optInt("video")}", !downloads && kind == "video") { vm.filterKind("video") } }
             item { FilterChipRow(LineIcons.Folder, "网盘 ${c.optInt("pan")}", !downloads && kind == "pan" && section == null) { vm.filterKind("pan") } }
-            item { FilterChipRow(LineIcons.Download, "已下载的视频 ${c.optInt("downloads")}", downloads && section == null) { vm.showDownloads() } }
+            item { FilterChipRow(LineIcons.Download, "已下载素材 ${c.optInt("downloads")}", downloads && section == null) { vm.showDownloads() } }
             val group = if (downloads) "video" else if (kind == "pan") "pan" else ""
             if (group.isNotEmpty()) {
                 items(vm.sections.filter { it.kind == group }, key = { "f${it.id}" }) { s ->
@@ -1042,20 +1088,31 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
                 item { FilterChipRow(LineIcons.FolderPlus, "新建分区", false) { vm.sectionEditor = SectionEdit(null, null, group) } }
             }
         }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
+        if (vm.historyHasNext || vm.historyPage > 0) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center) {
+                RoundIcon(LineIcons.ChevronLeft, { vm.loadHistory(delta = -1) },
+                    enabled = vm.historyPage > 0 && !vm.historyBusy)
+                Text("第 " + (vm.historyPage + 1) + " 页", color = P.text2, fontSize = 13.sp)
+                RoundIcon(LineIcons.ChevronRight, { vm.loadHistory(delta = 1) },
+                    enabled = vm.historyHasNext && !vm.historyBusy)
+            }
+        }
+        val historyState = remember(vm.historyPage, section?.id, downloads, kind, vm.historySearch) { LazyListState() }
+        LazyColumn(Modifier.fillMaxSize(), state = historyState, contentPadding = PaddingValues(bottom = 20.dp)) {
             item {
                 Text(when {
-                    section?.kind == "video" -> "这个分区有 ${section.count} 个下载好的视频" + if (section.builtin) "（${section.name} 的视频下载后自动放进来）" else ""
+                    section?.kind == "video" -> "这个分区有 ${section.count} 个已下载素材" + if (section.builtin) "（${section.name} 的素材下载后自动归入）" else ""
                     section != null -> "这个分区有 ${section.count} 个网盘分享，点一下重新解析" + if (section.builtin) "（解析过的${section.name}分享自动放进来）" else ""
-                    downloads -> "共 ${vm.history.size} 个下载好的视频"
-                    else -> "共 ${vm.parses.size} 条${mapOf("video" to "视频", "pan" to "网盘分享")[kind] ?: ""}解析记录，点一下重新解析"
+                    downloads -> "本页 ${vm.history.size} 个已下载素材"
+                    else -> "本页 ${vm.parses.size} 条${mapOf("video" to "素材", "pan" to "网盘分享")[kind] ?: ""}解析记录，点一下重新解析"
                 }, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp))
             }
             if (downloads) {
                 if (vm.history.isEmpty()) item {
-                    EmptyState(if (vm.historySearch.isNotEmpty()) "没有找到记录" else if (section != null) "这个分区还没有视频" else "还没有下载好的视频",
-                        if (vm.historySearch.isNotEmpty()) "换个关键词试试" else if (section != null) "长按任意视频，选「移至分区」就能放进来"
-                        else "视频下载完成后会记录在这里，方便再次打开")
+                    EmptyState(if (vm.historySearch.isNotEmpty()) "没有找到记录" else if (section != null) "这个分区还没有素材" else "尚未下载素材",
+                        if (vm.historySearch.isNotEmpty()) "换个关键词试试" else if (section != null) "长按任意素材，选「移至分区」就能放进来"
+                        else "素材下载完成后会记录在这里，方便再次打开")
                 }
                 items(vm.history, key = { "h${it.id}" }) { h -> HistoryRow(h, vm, goHome) }
             } else {
@@ -1068,7 +1125,7 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
         }
     }
     if (confirmClear) VdAlert(
-        title = if (downloads) "清空视频下载记录？" else "清空${mapOf("video" to "视频的", "pan" to "网盘分享的")[kind] ?: "全部"}解析记录？",
+        title = if (downloads) "清空素材下载记录？" else "清空${mapOf("video" to "视频的", "pan" to "网盘分享的")[kind] ?: "全部"}解析记录？",
         text = if (downloads) "只删除记录，不会删除已经下载的视频文件。" else "网盘分区里保存的分享链接也会一起清空。",
         confirm = "清空", danger = true, onConfirm = { confirmClear = false; vm.clearHistory() }, onDismiss = { confirmClear = false })
 }
@@ -1134,6 +1191,8 @@ private fun HistoryRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) 
     Row(Modifier.fillMaxWidth().combinedClickable(onClick = { if (h.exists) openRecord(ctx, h, vm) else menu = true },
         onLongClick = { menu = true }).padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        LibraryCover(h, Modifier.size(80.dp, 60.dp).clip(RoundedCornerShape(10.dp)))
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(h.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp,
                 color = if (h.exists) P.text else P.text3)
@@ -1141,7 +1200,7 @@ private fun HistoryRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PlatformTag(h.platform)
                 val cloudText = vm.cloud.status("rec:${h.id}")?.first
-                Text("  " + listOf(h.quality, fmtSize(h.size), fmtAgo(h.ts)).filter { it.isNotEmpty() }.joinToString(" · ") +
+                Text("  " + listOf(h.mediaLabel, h.quality, fmtSize(h.size), fmtAgo(h.ts)).distinct().filter { it.isNotEmpty() }.joinToString(" · ") +
                     (if (!h.exists) " · 文件已删除" else "") + (cloudText?.let { " · $it" } ?: ""),
                     fontSize = 12.sp, color = P.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -1171,13 +1230,13 @@ private fun SearchScreen(vm: MainViewModel, back: () -> Unit, onSection: (Long) 
         Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(LineIcons.ArrowLeft, back, size = 44.dp, iconSize = 22.dp, tint = P.text)
             Spacer(Modifier.width(4.dp))
-            SearchField(vm.searchQuery, { vm.search(it) }, "搜索解析记录、下载好的视频和分区", Modifier.weight(1f), focus)
+            SearchField(vm.searchQuery, { vm.search(it) }, "搜索解析记录、已下载素材和分区", Modifier.weight(1f), focus)
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
             if (secs.isNotEmpty()) {
                 item { SearchHeader("分区") }
                 items(secs, key = { "ss${it.id}" }) { s ->
-                    SearchItem(LineIcons.named(s.icon), s.name, if (s.kind == "pan") "${s.count} 个网盘分享" else "${s.count} 个视频",
+                    SearchItem(LineIcons.named(s.icon), s.name, if (s.kind == "pan") "${s.count} 个网盘分享" else "${s.count} 项素材",
                         onClick = { onSection(s.id) })
                 }
             }
@@ -1197,7 +1256,7 @@ private fun SearchScreen(vm: MainViewModel, back: () -> Unit, onSection: (Long) 
                 EmptyState(if (q.isEmpty()) "还没有解析记录" else "没有找到相关的记录",
                     if (q.isEmpty()) "解析过的视频和网盘分享会出现在这里" else "换个关键词试试")
             }
-            if (vm.searchResults.isNotEmpty()) item { SearchHeader("已下载的视频") }
+            if (vm.searchResults.isNotEmpty()) item { SearchHeader("已下载素材") }
             items(vm.searchResults, key = { "sr${it.id}" }) { h ->
                 var menu by remember { mutableStateOf(false) }
                 val sec = vm.sections.firstOrNull { it.id == h.sectionId }
@@ -1360,7 +1419,7 @@ private fun SectionDialog(edit: SectionEdit, vm: MainViewModel) {
     AlertDialog(onDismissRequest = { vm.sectionEditor = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (s == null) (if (edit.kind == "pan") "新建网盘分区" else "新建视频分区") else if (s.builtin) "重命名分区" else "编辑分区",
+                Text(if (s == null) (if (edit.kind == "pan") "新建网盘分区" else "新建素材分区") else if (s.builtin) "重命名分区" else "编辑分区",
                     color = P.text, fontSize = 18.sp, maxLines = 1, softWrap = false)
                 // 新建时：标题右边「已移除 N」，点开把从侧边栏移除过的分区放回来
                 val hidden = if (s == null) vm.sections.filter { it.kind == edit.kind && it.hidden } else emptyList()
@@ -1530,6 +1589,9 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
                     else "关：深色模式用和 Claude 官方一样的深灰色，长时间看更舒服", subtitleIsTip = true) {
                     Switch(vm.darkOled, { vm.changeOled(it) })
                 }
+                SettingsRow(null, "前台识别剪贴板", "仅在首页有焦点时检测，点「解析」后才请求网站") {
+                    Switch(vm.detectClipboard, vm::changeClipboard)
+                }
                 SettingsRow(null, "显示功能说明", "关掉后，每个选项下面解释它是做什么的小字不再显示，界面更干净；" +
                         "状态（已登录、当前版本……）、错误和警告不受影响", subtitleIsTip = true, divider = false) {
                     Switch(vm.showTips, { vm.changeShowTips(it) })
@@ -1550,7 +1612,7 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
             if (section == "core") SettingsGroup { CoreRows(vm) }
             if (section == "about") SettingsGroup {
                 val rel = vm.appRelease
-                SettingsRow(LineIcons.Info, "版本", "链接解析下载器 ${vm.appVersion}" +
+                SettingsRow(LineIcons.Info, "版本", "万象下载器 ${vm.appVersion}" +
                         (if (vm.appCheckStatus.isNotEmpty()) " · ${vm.appCheckStatus}" else "") +
                         (if (rel == null) "\n点击检查新版本" else "\n点击查看新版本"),
                     subtitleColor = if (rel != null) P.accent else null,
@@ -1788,7 +1850,7 @@ private fun fmtPublished(iso: String): String = runCatching {
 }.getOrDefault("")
 
 /**
- * 更新窗口（和电脑版同一个结构）：顶部星芒 + 「链接解析下载器 x.y.z」+ 一行灰色小字（当前版本 · 发布日期 · 安装包大小）；
+ * 更新窗口（和电脑版同一个结构）：顶部星芒 + 「WanxiangDownloader x.y.z」+ 一行灰色小字（当前版本 · 发布日期 · 安装包大小）；
  * 中间是按「新功能 / 改进 / 修复」分组的更新内容，内容多时在窗口里滚动，不截断；
  * 底部「下载」「以后再说」「跳过此版本」和「在 GitHub 查看完整说明」。
  */
@@ -1804,7 +1866,7 @@ private fun AppUpdateDialog(vm: MainViewModel) {
                     Spark(34.dp)
                     Spacer(Modifier.width(14.dp))
                     Column {
-                        Text("链接解析下载器 ${rel.version}", fontFamily = Serif, fontSize = 21.sp, color = P.text)
+                        Text("万象下载器 ${rel.version}", fontFamily = Serif, fontSize = 21.sp, color = P.text)
                         Text(listOf("当前 ${vm.appVersion}", fmtPublished(rel.published).let { if (it.isEmpty()) "" else "发布于 $it" },
                             if (rel.size > 0) "安装包 ${fmtSize(rel.size)}" else "").filter { it.isNotEmpty() }.joinToString(" · "),
                             fontSize = 12.sp, color = P.text3)
@@ -1885,7 +1947,7 @@ private fun DuplicateDialog(item: VideoItem, hit: HistoryHit, vm: MainViewModel)
         dismissButton = {
             Row {
                 TextButton(onClick = { vm.duplicate = null }) { Text("取消", color = P.text2) }
-                TextButton(onClick = { vm.duplicate = null; openUri(ctx, Uri.parse(hit.uri), "video/*", vm) }) { Text("打开已有文件", color = P.text) }
+                TextButton(onClick = { vm.duplicate = null; vm.viewSaved(item, hit.uri, hit.quality) }) { Text("打开已有文件", color = P.text) }
             }
         },
     )

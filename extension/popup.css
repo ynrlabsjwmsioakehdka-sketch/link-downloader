@@ -1,0 +1,47 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --text: #24221e;
+  --meta: #6a6661;
+  --stroke: #e8e5de;
+  --accent: #ae4322;
+  --control: #24221e;
+  --surface: #f7f6f3;
+  --green: #23724c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d1c1b;
+    --text: #faf9f7;
+    --meta: #c1bcb5;
+    --stroke: #46433f;
+    --accent: #faab8d;
+    --control: #faf9f7;
+    --surface: #302e2a;
+    --green: #85d4ac;
+  }
+}
+body { width: 320px; margin: 0; padding: 18px; color: var(--text); background: var(--bg);
+  font: 13px/1.6 "Microsoft YaHei", "PingFang SC", sans-serif; }
+header,.line { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+header { padding-bottom: 13px; border-bottom: 1px solid var(--stroke); }
+strong { font-size: 17px; }
+strong::before { content: '✳'; margin-right: 8px; font-size: 19px; color: var(--accent); }
+#state, .label, footer { color: var(--meta); font-size: 12px; }
+#state::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px;
+  background: currentColor; border-radius: 100%; vertical-align: 1px; }
+#state[data-state="active"], output[data-ok="true"] { color: var(--green); }
+#state[data-state="blocked"], #state[data-state="pending"], #state[data-state="mismatch"] { color: var(--accent); }
+#current { padding: 14px 0; }
+#platform { font-size: 12px; font-weight: 600; }
+p { margin: 0; }
+#address { margin-top: 6px; padding: 10px 12px; border-radius: 8px; background: var(--surface);
+  font: 12px/1.6 Consolas, "Microsoft YaHei", monospace; overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
+#hint { margin-bottom: 10px; }
+button { cursor: pointer; font: inherit; font-weight: 600; box-sizing: border-box; width: 100%;
+  padding: 9px 12px; border: 1px solid transparent; border-radius: 9px; background: var(--control); color: var(--bg); }
+button:hover:not(:disabled) { opacity: .85; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+output:not(:empty) { display: block; margin-top: 12px; color: var(--accent); }
+footer { margin-top: 14px; border-top: 1px solid var(--stroke); padding-top: 11px; }

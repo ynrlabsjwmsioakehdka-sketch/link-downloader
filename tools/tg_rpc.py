@@ -14,7 +14,7 @@ import time
 box = os.path.abspath(sys.argv[1])
 reqs = json.load(open(sys.argv[2], encoding='utf-8'))
 quiet = '--quiet-events' in sys.argv
-data = os.path.join(box, 'VideoDownloader', 'pan')
+data = os.path.join(box, 'WanxiangDownloader', 'pan')
 dl = os.path.join(box, 'dl')
 os.makedirs(data, exist_ok=True)
 os.makedirs(dl, exist_ok=True)

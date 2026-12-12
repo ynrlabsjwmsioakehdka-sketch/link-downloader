@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "LinkDownloader"
+rootProject.name = "WanxiangDownloader"
 include(":app")

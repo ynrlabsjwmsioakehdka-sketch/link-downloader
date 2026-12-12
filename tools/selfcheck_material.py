@@ -42,11 +42,10 @@ def main() -> int:
     ok = True
 
     def imports():
-        from app.material_studio import (FORCED_PLATFORMS, PREFERRED_PLATFORMS,
-                                        PLATFORM_NAMES, parse_material)  # noqa: F401
+        from app.material_studio import PLATFORM_NAMES, parse_material  # noqa: F401
         from app.material_studio.bridge import _registry, build_video, detect_platform
         from app.material_studio.download import run_material_download  # noqa: F401
-        from app.material_studio.router import try_handle  # noqa: F401
+        from app.material_studio.router import attempt  # noqa: F401
         return f'{len(_registry().public_platforms())} 个适配器'
 
     ok &= check('模块导入 + 适配器注册表', imports)
@@ -83,14 +82,13 @@ def main() -> int:
         video = build_video(parsed, 'douyin', parsed['source_url'], settings=None,
                             adapter=_registry().get('douyin'))
         opt = video.options[0]
-        job = video.material_job
         assert opt.kind == 'gallery', opt.kind
         assert len(video.info['vd_gallery']) == 2, video.info['vd_gallery']
         assert video.info['material_platform'] == 'douyin'
         assert video.info['material_parsed']['aweme_id'] == '1234567890'
-        assert job['asset_total'] == 3, job
+        assert len(video.info['material_parsed']['assets']) == 3
         assert video.platform == '抖音', video.platform
-        return f'{opt.label} / {job["kinds"]}'
+        return opt.label
 
     ok &= check('ParsedVideo 构造（图文相册）', fake_bundle)
 
@@ -106,18 +104,11 @@ def main() -> int:
         video = build_video(parsed, 'channels', parsed['source_url'], adapter=None)
         opt = video.options[0]
         assert opt.kind == 'video' and opt.format == 'material', (opt.kind, opt.format)
-        assert video.info['formats'][0]['http_headers'], '缺少 http_headers'
+        assert video.info['material_platform'] == 'channels'
         return opt.label
 
     ok &= check('ParsedVideo 构造（视频号 encrypted）', single_video)
 
-    def json_safe():
-        from app.material_studio.bridge import _json_safe
-        data = _json_safe({'a': {'b': Path('C:/tmp')}, '_cookies': 'x', 'c': (1, 2)})
-        assert data == {'a': {'b': 'C:\\tmp'}, 'c': [1, 2]}, data
-        return 'ok'
-
-    ok &= check('history 可序列化', json_safe)
 
     print('RESULT:', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1

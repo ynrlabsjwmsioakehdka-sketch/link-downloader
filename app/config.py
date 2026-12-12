@@ -4,6 +4,8 @@ import shutil
 import sys
 from dataclasses import asdict, dataclass, field, fields
 
+from . import PRODUCT
+
 
 def app_root():
     """程序所在目录：源码运行时为项目根目录，打包后为 exe 所在目录。只放程序文件（ffmpeg、网盘引擎等），不写数据。"""
@@ -13,15 +15,15 @@ def app_root():
 
 
 def data_root():
-    """用户数据目录 %APPDATA%\\VideoDownloader：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
+    """用户数据目录 %APPDATA%\\WanxiangDownloader：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
     装在 Program Files 里也能写；卸载 / 升级软件不会丢。B站登录和网盘账号本来就在这里。"""
-    return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+    return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), PRODUCT)
 
 
 ROOT = app_root()
 DATA = data_root()
 CONFIG_PATH = os.path.join(DATA, 'config.json')
-DEFAULT_DOWNLOAD_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', '链接解析下载器')
+DEFAULT_DOWNLOAD_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', PRODUCT)
 
 # 2.1 之前这些数据放在程序文件夹里
 LEGACY_ITEMS = ('config.json', 'history.db', 'history.db-wal', 'history.db-shm', 'tasks.json', 'cookies', 'avatar')
@@ -64,7 +66,7 @@ def _auto_migrate():
         return
     cands = [ROOT]
     if not getattr(sys, 'frozen', False):
-        cands += [os.path.join(ROOT, 'dist', '链接解析下载器'), os.path.join(ROOT, 'dist', '视频解析下载器')]
+        cands += [os.path.join(ROOT, 'dist', '万象下载器')]
     cands = [c for c in cands if has_legacy_data(c)]
     if not cands:
         return
@@ -143,6 +145,7 @@ class Settings:
     cookie_browser: str = 'firefox'
     cookie_file: str = ''
     auto_parse_clipboard: bool = True
+    repair_watermark: bool = True  # 仅在官方原图不可用且备用图带有明确水印标记时尝试
     save_cover: bool = False      # 下载视频时同时保存封面
     embed_cover: bool = True      # 把封面写进视频/音频文件（资源管理器、播放器里显示封面）
     subfolder: str = 'none'       # 自动分文件夹

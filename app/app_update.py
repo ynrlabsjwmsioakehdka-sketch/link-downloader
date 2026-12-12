@@ -1,8 +1,8 @@
 """检查软件本身有没有新版本（电脑版和安卓版共用）。
 
 看 GitHub 上最新的发布（Release）。电脑版和安卓版不一定同时更新（比如 v2.1.1 只有安卓版变了），
-所以不看发布的标签，而是看附件文件名里的版本号：
-  LinkDownloader-2.1.1-android.apk / LinkDownloader-2.1.0-windows-setup.exe / LinkDownloader-2.1.0-windows.zip
+按附件区分平台。只读取自有仓库稳定标签下的同名资产，附件版本不得高于标签。
+  WanxiangDownloader-2.1.1-android.apk / WanxiangDownloader-2.1.0-windows-setup.exe / WanxiangDownloader-2.1.0-windows.zip
 
 发布说明的格式约定（README「发布流程」里也写了）：
 
@@ -22,17 +22,18 @@ import hashlib
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 
-from . import APP_VERSION
+from . import APP_VERSION, GITHUB_URL, PRODUCT, REPO
 
-REPO = 'MoyerZhang-Claude/link-downloader'
-RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
+RELEASES_PAGE = f'{GITHUB_URL}/releases/latest'
 _API = f'https://api.github.com/repos/{REPO}/releases/latest'
-
+_VERSION = r'[0-9]+\.[0-9]+\.[0-9]+'
+_TAG = re.compile('v' + _VERSION)
 _ASSET = {
-    'windows': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)$'),
-    'android': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-android\.apk$'),
+    'windows': re.compile(rf'{re.escape(PRODUCT)}-({_VERSION})-windows(?:-setup\.exe|\.zip)'),
+    'android': re.compile(rf'{re.escape(PRODUCT)}-({_VERSION})-android\.apk'),
 }
 _PLATFORM_TAGS = {'windows': ('电脑版', 'Windows', 'PC', '桌面版'), 'android': ('安卓版', 'Android', '手机版')}
 GROUPS = ('新功能', '改进', '修复')
@@ -102,11 +103,21 @@ def parse_release(data, platform, current=APP_VERSION):
     返回 {'version', 'page', 'download', 'notes', 'sections', 'published', 'size', 'digest', 'name'}：
     sections 是分好组的更新内容（见 parse_notes），published 发布时间（ISO 格式），
     size 安装包字节数，digest 安装包的 sha256（GitHub 给的，没有就是空），name 安装包文件名。"""
+    tag = data.get('tag_name') or ''
+    if not _TAG.fullmatch(tag) or data.get('draft') or data.get('prerelease'):
+        return None
+    page = f'{GITHUB_URL}/releases/tag/{tag}'
+    if data.get('html_url') != page:
+        return None
     rx = _ASSET[platform]
     best, asset = None, None
     for a in data.get('assets') or []:
-        m = rx.match(a.get('name') or '')
-        if not m:
+        name = a.get('name') or ''
+        m = rx.fullmatch(name)
+        if (not m or _norm(m.group(1)) > _norm(tag) or a.get('state', 'uploaded') != 'uploaded'
+                or a.get('browser_download_url') != f'{GITHUB_URL}/releases/download/{tag}/{name}'):
+            continue
+        if platform == 'android' and not re.fullmatch('sha256:[0-9a-fA-F]{64}', a.get('digest') or ''):
             continue
         v = m.group(1)
         # 同一版本有安装包和压缩包时，优先给安装包
@@ -116,10 +127,10 @@ def parse_release(data, platform, current=APP_VERSION):
         return None
     digest = asset.get('digest') or ''
     body = data.get('body') or ''
-    return {'version': best, 'page': data.get('html_url') or RELEASES_PAGE,
+    return {'version': best, 'page': page, 'tag': tag,
             'download': asset.get('browser_download_url') or '', 'notes': body[:4000],
             'sections': parse_notes(body, platform), 'published': data.get('published_at') or '',
-            'size': int(asset.get('size') or 0), 'digest': digest[7:].lower() if digest.startswith('sha256:') else '',
+            'size': int(asset.get('size') or 0), 'digest': digest[7:].lower() if re.fullmatch('sha256:[0-9a-fA-F]{64}', digest) else '',
             'name': asset.get('name') or ''}
 
 
@@ -130,13 +141,29 @@ def _opener(proxy=''):
     return urllib.request.build_opener()
 
 
-def check(platform, current=APP_VERSION, timeout=10, proxy=''):
+def check(platform, current=APP_VERSION, timeout=10, proxy='', *, explain=False):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
-    req = urllib.request.Request(_API, headers={'User-Agent': 'LinkDownloader-update-check',
+    req = urllib.request.Request(_API, headers={'User-Agent': 'WanxiangDownloader-update-check',
                                                 'Accept': 'application/vnd.github+json'})
-    with _opener(proxy).open(req, timeout=timeout) as r:
+    try:
+        response = _opener(proxy).open(req, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        err.close()
+        if err.code == 429 or (err.code == 403 and (err.headers or {}).get('X-RateLimit-Remaining') == '0'):
+            raise RuntimeError('GitHub 更新请求已达限额，请稍后重试或在项目发布页查看。') from err
+        raise
+    with response as r:
+        if r.geturl() != _API:
+            raise RuntimeError('更新源已重定向，已停止检查')
         data = json.load(r)
-    return parse_release(data, platform, current)
+    selected = parse_release(data, platform, current)
+    # A desktop-only release must never point the Android installation flow to
+    # a CI artifact, a debug build or a different application ID.
+    if (explain and platform == 'android' and not selected
+            and parse_release(data, 'windows', current='0.0.0')
+            and not parse_release(data, 'android', current='0.0.0')):
+        return {'version': '', 'message': '本次发布未提供可更新的 Android 正式包，请继续使用当前版本'}
+    return selected
 
 
 def _sha256(path):
@@ -147,14 +174,23 @@ def _sha256(path):
     return h.hexdigest().lower()
 
 
+def valid_installer(rel):
+    """仅允许自有稳定版本下的 Windows 安装文件。"""
+    name, tag = rel.get('name') or '', rel.get('tag') or ''
+    match = _ASSET['windows'].fullmatch(name)
+    return bool(match and name.endswith('-setup.exe') and _TAG.fullmatch(tag)
+                and _norm(APP_VERSION) < _norm(match.group(1)) <= _norm(tag)
+                and rel.get('version') == match.group(1)
+                and rel.get('download') == f'{GITHUB_URL}/releases/download/{tag}/{name}'
+                and re.fullmatch('[0-9a-f]{64}', rel.get('digest') or ''))
+
+
 def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, proxy=''):
     """电脑版应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。
     没有校验值、或者校验不通过，一律抛异常并删掉文件——来路说不清的安装包绝不运行。
     之前已经下载好、校验也对得上的（下载完选了「稍后安装」）直接用，不重新下载。取消时抛 InterruptedError。"""
-    if not rel.get('download') or not rel.get('name', '').endswith('-setup.exe'):
+    if not valid_installer(rel):
         raise RuntimeError('这个版本没有可以直接安装的安装包，请到下载页下载')
-    if not rel.get('digest'):
-        raise RuntimeError('GitHub 没有给出这个安装包的校验值，为安全起见不自动安装，请到下载页下载')
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, re.sub(r'[^\w.\-]', '_', rel['name']))
     try:
@@ -166,7 +202,7 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
         pass
     part = path + '.part'
     h = hashlib.sha256()
-    req = urllib.request.Request(rel['download'], headers={'User-Agent': 'LinkDownloader-update'})
+    req = urllib.request.Request(rel['download'], headers={'User-Agent': 'WanxiangDownloader-update'})
     try:
         with _opener(proxy).open(req, timeout=timeout) as r, open(part, 'wb') as f:
             total = int(r.headers.get('Content-Length') or 0) or rel.get('size') or 0
@@ -179,6 +215,8 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
                 done += len(chunk)
                 if progress and total:
                     progress(min(1.0, done / total))
+        if cancelled and cancelled():
+            raise InterruptedError('已取消')
         if h.hexdigest().lower() != rel['digest']:
             raise RuntimeError('下载的安装包校验不通过（可能没下完整，或者被改动过），已经删除、没有运行。可以重试，或到下载页下载')
         os.replace(part, path)

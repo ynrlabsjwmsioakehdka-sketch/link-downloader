@@ -1,4 +1,4 @@
-"""搜索面板（像 Claude 的搜索）：盖在窗口上，输入框 + 结果列表，搜解析记录（视频和网盘分享，点一下重新解析）、下载好的视频和分区。
+"""搜索面板（像 Claude 的搜索）：盖在窗口上，输入框 + 结果列表，搜解析记录（视频和网盘分享，点一下重新解析）、已下载素材和分区。
 ↑↓ 选择，Enter 打开，Esc 关闭；右键结果有完整菜单（重命名、移至分区等）。"""
 import os
 
@@ -75,7 +75,7 @@ class SearchPanel(ui.Overlay):
         top.addWidget(self.search_icon)
         self.edit = QLineEdit()
         self.edit.setObjectName('searchBig')
-        self.edit.setPlaceholderText("搜索解析记录、下载好的视频和分区…")
+        self.edit.setPlaceholderText("搜索解析记录、已下载素材和分区…")
         self.edit.installEventFilter(self)
         top.addWidget(self.edit, 1)
         x = ui.IconButton('x', '关闭（Esc）', size=34, icon_size=18)
@@ -146,12 +146,12 @@ class SearchPanel(ui.Overlay):
                 meta = '  ·  '.join(x for x in ('网盘分享' if rec['kind'] == 'pan' else rec['platform'], rec['info'] or '',
                                                  sec['name'] if sec and rec['kind'] == 'pan' else '', self.win.ago(rec['ts'])) if x)
                 icon = sec['icon'] if sec else ('folder' if rec['kind'] == 'pan' else 'film')
-                row = self._add(icon, rec['title'] or rec['url'], meta + '  ·  点击重新解析', lambda r=rec: self._reparse(r))
+                row = self._add(icon, rec['title'] or rec['url'], meta + ('  ·  点击重新解析' if rec['kind']=='pan' else '  ·  优先查看本地素材'), lambda r=rec: self._reparse(r))
                 row.menu.connect(lambda pos, r=rec: self.win._parse_menu(r, pos, after=self.refresh))
-        # 下载好的视频：点一下打开
+        # 已下载素材：点一下打开
         recs = hist.recent(q, limit=30, kind='video') if q else []
         if recs:
-            self._header('已下载的视频')
+            self._header('已下载素材')
             for h in recs:
                 sec = sections.get(h['section_id'])
                 exists = bool(h['filepath']) and os.path.exists(h['filepath'])
@@ -204,7 +204,7 @@ class SearchPanel(ui.Overlay):
 
     def _reparse(self, rec):
         self.close_panel()
-        self.win._reparse_record(rec)
+        self.win._view_or_reparse(rec)
 
     def _open_section(self, sid):
         self.close_panel()

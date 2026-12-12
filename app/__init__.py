@@ -1,2 +1,6 @@
-APP_NAME = '链接解析下载器'
-APP_VERSION = '2.8.0'
+APP_NAME = '万象下载器'
+APP_VERSION = '2.12.0'
+PRODUCT = 'WanxiangDownloader'
+APP_ID = PRODUCT + '.App'
+REPO = 'ynrlabsjwmsioakehdka-sketch/link-downloader'
+GITHUB_URL = f'https://github.com/{REPO}'

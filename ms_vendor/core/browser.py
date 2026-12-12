@@ -9,13 +9,12 @@ available the caller can fall back to its normal HTTP implementation.
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 _BROWSER_LOCK = threading.Lock()
@@ -34,7 +33,19 @@ class RenderedPage:
     html: str
     final_url: str
     title: str = ""
-    cookies: tuple[dict[str, Any], ...] = ()
+    media_urls: tuple[str, ...] = ()
+
+
+def _wechat_video(page_url, response):
+    """Allow only article media from the WeChat video CDN in this visible tab."""
+    if urlsplit(page_url).hostname != "mp.weixin.qq.com" or response.status not in (200, 206):
+        return None
+    parts = urlsplit(response.url)
+    if (parts.scheme == "https" and parts.netloc == "mpvideo.qpic.cn"
+            and parts.path.lower().endswith(".mp4")
+            and response.headers.get("content-type", "").partition(";")[0].lower() == "video/mp4"):
+        return response.url
+    return None
 
 
 def find_edge_executable() -> str | None:
@@ -64,108 +75,25 @@ def find_edge_executable() -> str | None:
 
 
 def default_browser_profile() -> Path:
-    """Use an app-owned profile so an open personal Edge profile is untouched.
-
-    Logins saved in this profile (Yuanbao, Bilibili, WeChat article
-    verification) must survive Windows temp-file cleanup, so the durable
-    location is %LOCALAPPDATA%.  The temp tree is only a fallback for managed
-    machines that deny writes there.  An existing temp profile (including a
-    login the user already completed) is migrated once.
-    """
-
-    override = os.environ.get("DOWNLOADER_BROWSER_PROFILE")
-    if override:
-        return Path(override).expanduser()
-
-    legacy = Path(tempfile.gettempdir()) / "material-downloader" / "browser-profile"
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if not local_app_data:
-            return legacy
-        durable = Path(local_app_data) / "material-downloader" / "browser-profile"
-    else:
-        durable = Path.home() / ".material-downloader" / "browser-profile"
-
-    try:
-        durable.mkdir(parents=True, exist_ok=True)
-        probe = durable / f".write-test-{os.getpid()}"
-        probe.write_bytes(b"ok")
-        probe.unlink(missing_ok=True)
-    except OSError:
-        return legacy
-
-    _migrate_legacy_profile(legacy, durable)
-    return durable
-
-
-def _migrate_legacy_profile(legacy: Path, durable: Path) -> None:
-    """Move an existing temp profile to the durable location, best effort."""
-
-    try:
-        has_content = any(legacy.iterdir())
-    except OSError:
-        return
-    if not has_content:
-        return
-    try:
-        if any(durable.iterdir()):
-            return  # Durable profile already in use; leave it alone.
-        for child in legacy.iterdir():
-            shutil.move(str(child), str(durable / child.name))
-        try:
-            legacy.rmdir()
-        except OSError:
-            pass
-    except OSError:
-        return
+    """Use a dedicated profile, never open another application's account store."""
+    root = os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share"
+    return Path(root) / "WanxiangDownloader" / "wechat-browser"
 
 
 def launch_persistent_with_retry(playwright, profile: Path, options: dict[str, Any], attempts: int = 3):
-    """Launch the persistent browser, retrying transient instant-exit failures.
-
-    Edge occasionally exits right after spawn while the debugging pipe is
-    being handed over (observed intermittently on busy desktops; the same
-    profile launches fine on retry).  A short retry with a stale-process
-    sweep turns that flake into an occasional one-second delay.  The sweep
-    only ever touches processes using OUR profile directory.
-    """
-
+    """Retry startup briefly without terminating any existing browser process."""
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
             return playwright.chromium.launch_persistent_context(str(profile), **options)
         except Exception as exc:  # playwright raises several error types
             last_error = exc
-            _terminate_stale_browser_processes(options.get("executable_path"), profile)
             if attempt + 1 < attempts:
                 threading.Event().wait(1.0 + attempt)
     raise BrowserLaunchError(
         "浏览器启动失败（已重试）。请关闭多余的 Edge/Chrome 窗口后重试。"
-        f"原始错误：{type(last_error).__name__}: {str(last_error).splitlines()[0][:200]}"
+        f"错误类型：{type(last_error).__name__}"
     ) from last_error
-
-
-def _terminate_stale_browser_processes(executable: str | None, profile: Path) -> None:
-    """Kill only leftover browser processes bound to our own profile dir."""
-
-    if os.name != "nt":
-        return
-    binary = Path(executable or "msedge.exe").name
-    marker = str(profile).replace("'", "''")
-    script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
-        "Where-Object { $_.CommandLine -like '*%s*' } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        % (binary, marker)
-    )
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True,
-            timeout=20,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return
 
 
 def render_page_html(
@@ -173,6 +101,7 @@ def render_page_html(
     *,
     timeout_ms: int = 60_000,
     visible: bool = True,
+    proxy: str = "",
     user_data_dir: Path | None = None,
 ) -> RenderedPage:
     """Open ``url`` in a persistent local browser and return the rendered DOM.
@@ -187,7 +116,7 @@ def render_page_html(
         from playwright.sync_api import sync_playwright
     except Exception as exc:  # pragma: no cover - depends on optional install
         raise BrowserRenderError(
-            "未安装 Playwright，已跳过浏览器抓取；请运行 pip install -r requirements.txt"
+            "未安装 Playwright，已跳过浏览器抓取；请运行 pip install -r requirements-material.txt"
         ) from exc
 
     executable = find_edge_executable()
@@ -197,15 +126,16 @@ def render_page_html(
     except OSError:
         # A caller-provided profile should be honoured when possible, but a
         # stale/locked path must not make WeChat extraction unusable.
-        fallback = Path(tempfile.gettempdir()) / "material-downloader" / "browser-profile"
+        fallback = Path(tempfile.gettempdir()) / "WanxiangDownloader" / "browser-profile"
         fallback.mkdir(parents=True, exist_ok=True)
         profile = fallback
     launch_options: dict[str, Any] = {
         "headless": not visible,
         "locale": "zh-CN",
         "viewport": {"width": 1440, "height": 1000},
-        "args": ["--disable-blink-features=AutomationControlled"],
     }
+    if proxy:
+        launch_options["proxy"] = {"server": proxy}
     if executable:
         launch_options["executable_path"] = executable
 
@@ -222,6 +152,15 @@ def render_page_html(
                 context = launch_persistent_with_retry(playwright, profile, launch_options)
                 try:
                     page = context.pages[0] if context.pages else context.new_page()
+                    media_urls = {}
+
+                    def remember(response):
+                        video = _wechat_video(page.url, response)
+                        if video:
+                            media_urls[video] = None
+
+                    if visible and urlsplit(url).hostname == "mp.weixin.qq.com":
+                        page.on("response", remember)
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     # WeChat lazy-loads article images and sometimes swaps its
                     # content root after a verification redirect.
@@ -238,27 +177,26 @@ def render_page_html(
                             if body_text
                             else "页面没有返回可识别的文章正文"
                         )
-                        raise BrowserRenderError(f"{hint}：{exc}") from exc
+                        raise BrowserRenderError(hint) from exc
 
                     # The browser-based open-source WeChat downloaders all do
                     # this for a reason: images are commonly lazy-loaded and
                     # only receive their real CDN URL after scrolling.
-                    for _ in range(5):
-                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    for step in range(1, 7):
+                        page.evaluate("(step) => window.scrollTo(0, document.body.scrollHeight * step / 6)", step)
                         page.wait_for_timeout(280)
                     page.evaluate("window.scrollTo(0, 0)")
                     page.wait_for_timeout(500)
                     html = page.content()
-                    cookies = tuple(context.cookies())
                     return RenderedPage(
                         html=html,
                         final_url=page.url,
                         title=page.title(),
-                        cookies=cookies,
+                        media_urls=tuple(media_urls),
                     )
                 finally:
                     context.close()
     except BrowserRenderError:
         raise
     except Exception as exc:
-        raise BrowserRenderError(f"浏览器打开文章失败：{exc}") from exc
+        raise BrowserRenderError(f"浏览器打开文章失败（{type(exc).__name__}）") from exc

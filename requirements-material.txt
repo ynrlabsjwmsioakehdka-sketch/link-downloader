@@ -1,15 +1,12 @@
-# 万象素材台补全包依赖（在 link-downloader 的 requirements.txt 之后安装）
-# 这些库是 ms_vendor/（自研六平台适配器）真正用到的：
-#   bs4 / markdownify  —— 公众号正文转 Markdown
-#   PIL / numpy / cv2  —— 原图去水印兜底、图片落盘
-#   cryptography       —— 视频号/加密素材处理
-#   imageio_ffmpeg     —— 找不到系统 ffmpeg 时自带一份
-#   playwright         —— 抖音/视频号的浏览器兜底路径（浏览器内核不预装，首次用会提示）
+# Windows 端素材插件依赖，另安装 requirements.txt 中的原生内核与桌面界面。
+# HTTP 元数据请求和公众号离线归档
+requests==2.34.2
 beautifulsoup4==4.13.4
 markdownify==1.1.0
+# 仅在下载抖音备用图后按需加载
 pillow==11.3.0
 numpy==2.2.6
 opencv-python-headless==4.11.0.86
-cryptography==45.0.6
+# 内置 FFmpeg 缺失时的打包回退与公众号动态页面渲染
 imageio-ffmpeg==0.6.0
 playwright==1.54.0

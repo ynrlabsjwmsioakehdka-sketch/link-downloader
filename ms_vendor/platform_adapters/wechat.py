@@ -1,22 +1,23 @@
-"""WeChat Official Account article to Markdown adapter."""
+"""WeChat Official Account public articles and portable offline media archives."""
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
-import time
-from copy import copy
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import requests
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, Tag
 from markdownify import markdownify
 
-from ms_vendor.core.browser import BrowserRenderError, RenderedPage, render_page_html
-from ms_vendor.core.files import guess_extension, platform_output_dir, safe_filename, unique_path
+from ms_vendor.core.browser import BrowserRenderError, render_page_html
+from .wechat_archive import save_archive
+from .wechat_media import ArticleMedia, MEDIA, absolute
 from ms_vendor.core.tasks import TaskContext
+from ms_vendor.core.http import TIMEOUT, metadata_session, configure_proxy
 from ms_vendor.platform_adapters.base import PlatformAdapter
 
 
@@ -24,22 +25,19 @@ class WechatAdapter(PlatformAdapter):
     platform_id = "wechat"
     name = "微信公众号"
     short_name = "公众号"
-    description = (
-        "直接粘贴公众号文章链接，默认用 Edge 真实页面抽取正文；"
-        "遇到登录/验证可在弹窗中完成，图片随后保存到本地。"
-    )
+    description = "保存公众号正文、配图、视频和音频，生成本地 HTML 及 Markdown。"
     placeholder = "粘贴微信公众号文章链接，例如：https://mp.weixin.qq.com/s/..."
     folder_name = "微信公众号"
     accent = "#07c160"
-    download_label = "保存 Markdown 文章"
+    download_label = "保存离线文章"
     options: list[dict[str, Any]] = [
         {
             "id": "source_mode",
             "type": "select",
             "label": "文章抓取方式",
-            "default": "browser",
+            "default": "http",
             "choices": [
-                {"value": "browser", "label": "浏览器真实页面（推荐）"},
+                {"value": "browser", "label": "浏览器真实页面"},
                 {"value": "http", "label": "直接请求页面（更快）"},
             ],
         }
@@ -72,21 +70,8 @@ class WechatAdapter(PlatformAdapter):
     ]
 
     def __init__(self) -> None:
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/143.0.0.0 Safari/537.36"
-                ),
-                "Accept": (
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                    "image/avif,image/webp,*/*;q=0.8"
-                ),
-                "Accept-Language": "zh-CN,zh;q=0.9",
-            }
-        )
+        self.session = metadata_session()
+        self.session.headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 
     def can_handle(self, text: str) -> bool:
         return bool(self._url_pattern.search(html.unescape(text or "")))
@@ -107,20 +92,18 @@ class WechatAdapter(PlatformAdapter):
     ) -> dict[str, Any]:
         source_url = self._extract_url(share_text)
         options = options or {}
-        # Keep the direct adapter API backwards compatible for scripts/tests
-        # that do not pass UI options.  The desktop UI sends the recommended
-        # browser mode explicitly.
+        configure_proxy(self.session, options)
         source_mode = str(options.get("source_mode") or "http").lower()
         browser_error: Exception | None = None
 
         if source_mode != "http":
             try:
-                rendered = render_page_html(source_url)
-                self._merge_browser_cookies(rendered)
+                rendered = render_page_html(source_url, proxy=options.get("proxy") or "")
                 result = self._parse_html(
                     rendered.html,
                     source_url=source_url,
                     final_url=rendered.final_url,
+                    media_urls=getattr(rendered, "media_urls", ()),
                 )
                 result.setdefault("warnings", []).insert(
                     0,
@@ -152,12 +135,14 @@ class WechatAdapter(PlatformAdapter):
         try:
             response = self.session.get(
                 source_url,
-                timeout=(10, 40),
+                timeout=TIMEOUT,
                 allow_redirects=True,
             )
+            if response.status_code in (401, 403):
+                raise ValueError("微信需要登录或验证，请在浏览器中完成后重试")
             response.raise_for_status()
         except requests.RequestException as exc:
-            raise ValueError(f"公众号文章加载失败：{exc}") from exc
+            raise ValueError(f"公众号文章加载失败（{type(exc).__name__}）") from exc
         return self._parse_html(
             response.content,
             source_url=source_url,
@@ -170,13 +155,19 @@ class WechatAdapter(PlatformAdapter):
         *,
         source_url: str,
         final_url: str,
+        media_urls: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        if isinstance(page_html, bytes):
+            page_html = page_html.decode("utf-8", "replace")
         soup = BeautifulSoup(page_html, "html.parser")
+        media = ArticleMedia(soup, final_url, self.session, media_urls)
         root = self._find_content_root(soup)
+        if root is None and media.video_groups:
+            root = soup.new_tag("article")
         if root is None:
             page_text = soup.get_text(" ", strip=True)
             if "环境异常" in page_text or "访问过于频繁" in page_text:
-                raise ValueError("微信限制了本次访问，请稍后重试或换一条文章链接")
+                raise ValueError("微信需要登录或验证，请在浏览器中完成后重试")
             raise ValueError("没有找到公众号正文，文章可能已删除或需要登录后访问")
 
         title = self._find_text(
@@ -189,28 +180,20 @@ class WechatAdapter(PlatformAdapter):
             ["#js_name", ".rich_media_meta_nickname"],
             meta_property="article:author",
         ) or "微信公众号"
-        cover = self._find_meta(soup, "og:image")
-        markdown_template, images, warnings = self._convert_article(
-            copy(root),
-            final_url,
-        )
-        if not markdown_template.strip():
-            raise ValueError("正文转换结果为空，请确认链接是可公开访问的公众号文章")
+        cover = media.image(self._find_meta(soup, "og:image"), "cover")
+        # Standalone video articles can put their primary player above js_content.
+        for node in reversed(soup.select("#js_video_page, #js_mp_video_container, #js_video_container")):
+            if node is not root and root not in node.parents and node not in root.parents:
+                root.insert(0, node.extract())
+        template = self._convert_article(soup, root, media)
+        media.remaining()
+        assets = media.assets
+        if not template.strip():
+            if not assets:
+                raise ValueError("正文转换结果为空，请确认链接是可公开访问的公众号文章")
+            template = "见文末附件。\n"
 
-        assets = []
-        for index, image in enumerate(images, start=1):
-            assets.append(
-                {
-                    "type": "image",
-                    "index": index,
-                    "url": image["url"],
-                    "preview_url": image["url"],
-                    "filename": image["filename"],
-                    "source": "wechat_article",
-                    "is_original": True,
-                }
-            )
-
+        images = [asset for asset in assets if asset["type"] == "image"]
         return {
             "success": True,
             "platform": self.platform_id,
@@ -218,30 +201,19 @@ class WechatAdapter(PlatformAdapter):
             "work_id": self._article_id(final_url),
             "title": title,
             "author": author,
-            "cover": cover or (images[0]["url"] if images else None),
+            "cover": (cover or (images[0] if images else {})).get("preview_url"),
             "asset_count": len(assets),
             "assets": assets,
             "source_url": source_url,
             "final_url": final_url,
-            "warnings": warnings,
+            "warnings": media.warnings,
             "_article": {
-                "markdown": markdown_template,
-                "images": images,
+                "markdown": template,
+                "html": root.decode_contents(),
+                "missing": list(media.warnings),
+                "images": [{k: a[k] for k in ("url", "filename", "placeholder")} for a in images],
             },
         }
-
-    def _merge_browser_cookies(self, rendered: RenderedPage) -> None:
-        for cookie in rendered.cookies:
-            name = str(cookie.get("name") or "")
-            value = str(cookie.get("value") or "")
-            if not name:
-                continue
-            kwargs: dict[str, Any] = {}
-            if cookie.get("domain"):
-                kwargs["domain"] = cookie["domain"]
-            if cookie.get("path"):
-                kwargs["path"] = cookie["path"]
-            self.session.cookies.set(name, value, **kwargs)
 
     @staticmethod
     def _compact_error(error: Exception) -> str:
@@ -257,11 +229,14 @@ class WechatAdapter(PlatformAdapter):
             "#img-content",
             ".rich_media_area_primary_inner",
             "main .rich_media_content",
+            "#js_video_page",
+            "#js_mp_video_container",
+            "#js_video_container",
             "[class*='rich_media_content']",
         ]
         for selector in selectors:
             node = soup.select_one(selector)
-            if isinstance(node, Tag) and node.get_text(" ", strip=True):
+            if isinstance(node, Tag) and (node.get_text(" ", strip=True) or node.select_one(f"img,{MEDIA}")):
                 return node
 
         best_node: Tag | None = None
@@ -287,122 +262,87 @@ class WechatAdapter(PlatformAdapter):
                 best_score = score
         return best_node
 
-    def _convert_article(
-        self,
-        root: Tag,
-        page_url: str,
-    ) -> tuple[str, list[dict[str, str]], list[str]]:
-        warnings: list[str] = []
-        for selector in self._noise_selectors:
-            for node in self._usable_nodes(root, selector):
-                if node.name in {"img", "source"} and self._first_node_url(
-                    node,
-                    ["data-src", "data-original", "data-backsrc", "src"],
-                    page_url,
-                ):
-                    continue
-                node.decompose()
+    def _convert_article(self, soup: BeautifulSoup, root: Tag, media: ArticleMedia) -> str:
+        for comment in root.find_all(string=lambda value: isinstance(value, Comment)):
+            comment.extract()
+
+        # A lazy wrapper may still be display:none and contain the only usable URL.
+        resources = f"img, image, {MEDIA}"
+        for node in self._usable_nodes(root, ", ".join(self._noise_selectors) + ", template, form, object"):
+            if not self._is_usable_tag(node):
+                continue
+            if node.name in {"img", "image"} or (
+                node.name not in {"script", "style", "template", "form", "object"}
+                and (node.css.match(MEDIA) or node.select_one(resources))
+            ):
+                continue
+            node.decompose()
 
         for node in self._usable_nodes(root, "*"):
             if not self._is_usable_tag(node):
                 continue
-            style = str(node.get("style") or "").lower()
-            hidden = (
-                node.has_attr("hidden")
-                or node.get("aria-hidden") == "true"
-                or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", style)
-            )
-            # Some WeChat article templates keep a lazy image hidden until
-            # their own script swaps the CDN URL.  Do not discard a sourced
-            # image merely because its wrapper is currently hidden.
-            if hidden and node.name in {"img", "source"}:
-                if self._first_node_url(
-                    node,
-                    ["data-src", "data-original", "data-backsrc", "src"],
-                    page_url,
-                ):
+            style = str(node.get("style") or "")
+            hidden = (node.has_attr("hidden") or node.get("aria-hidden") == "true"
+                      or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", style, re.I))
+            backgrounds = re.findall(r"""url\(\s*['"]?([^'")\s]+)""", style, re.I)
+            if hidden and not backgrounds and not node.select_one(resources) and node.name in (
+                "div", "p", "span", "section"
+            ) and not node.css.match(MEDIA):
+                node.decompose()
+                continue
+            for value in backgrounds:
+                node.insert_before(soup.new_tag("img", src=value, alt="背景图"))
+
+        # Rendered markup can move the ID and poster onto an outer wrapper.
+        # Prefer the inner player, but retain metadata when its src is a blob.
+        for node in self._usable_nodes(root, MEDIA):
+            if not self._is_usable_tag(node) or not any(p is root for p in node.parents):
+                continue
+            if node.name in {"div", "span", "section"}:
+                if nested := node.select_one(MEDIA):
+                    for key in ("data-mpvid", "data-vid", "data-cover", "data-coverurl", "poster",
+                                "data-voiceid", "data-mediaid", "data-voice_encode_fileid",
+                                "voice_encode_fileid", "data-audio-url", "data-video-url"):
+                        if node.get(key) and not nested.get(key):
+                            nested[key] = node[key]
                     continue
-            if hidden:
-                node.decompose()
+            media.replace_player(node, soup)
 
-        media_count = 0
-        for node in self._usable_nodes(
-            root, "iframe, video, audio, mpvoice, qqmusic, embed"
-        ):
-            if not self._is_usable_tag(node):
-                continue
-            source_url = self._first_node_url(
-                node,
-                ["src", "data-src", "data-mpvid", "data-url"],
-                page_url,
-            )
-            if source_url:
-                replacement = BeautifulSoup(
-                    f'<p><a href="{html.escape(source_url)}">'
-                    f"媒体内容：{html.escape(source_url)}</a></p>",
-                    "html.parser",
-                ).p
-                node.replace_with(replacement)
-            else:
-                node.decompose()
-            media_count += 1
-        if media_count:
-            warnings.append(f"检测到 {media_count} 个音视频内容，已降级为链接或忽略。")
-
-        for anchor in self._usable_nodes(root, "a"):
-            if not self._is_usable_tag(anchor):
-                continue
-            raw_href = (
-                anchor.get("href")
-                or anchor.get("data-href")
-                or anchor.get("data-link")
-                or ""
-            )
-            absolute = self._absolute_url(raw_href, page_url)
-            if absolute:
-                anchor["href"] = absolute
-            elif anchor.get_text(strip=True):
-                anchor.attrs.pop("href", None)
-            else:
-                anchor.decompose()
-
-        self._normalize_code_blocks(root)
-        images: list[dict[str, str]] = []
-        for index, image in enumerate(self._usable_nodes(root, "img"), start=1):
+        for image in self._usable_nodes(root, "img, image, picture source"):
             if not self._is_usable_tag(image):
                 continue
-            source_url = self._first_node_url(
-                image,
-                ["data-src", "data-original", "data-backsrc", "src"],
-                page_url,
-            )
-            if not source_url or source_url.startswith("data:"):
-                alt = str(image.get("alt") or "").strip()
+            srcset = str(image.get("data-srcset") or image.get("srcset") or "")
+            sources = [image.get(k) for k in ("data-original", "data-src", "data-backsrc", "src", "href", "xlink:href")]
+            sources += [part.split()[0] for part in reversed(srcset.split(",")) if part.strip()]
+            urls = list(dict.fromkeys(u for val in sources if (u := absolute(val, media.page))))
+            alt = str(image.get("alt") or image.get("data-alt") or "").strip()
+            if not urls:
                 image.replace_with(f"[{alt}]") if alt else image.decompose()
                 continue
+            asset = media.image(urls[0])
+            asset["alternatives"] += [u for u in urls[1:] if u not in [asset["url"], *asset["alternatives"]]]
+            image.name = "img"
+            image.attrs = {"src": asset["placeholder"], "alt": alt or asset["label"]}
 
-            placeholder = f"__WX_IMG_{index:03d}__"
-            extension = self._image_extension(source_url, str(image.get("data-type") or ""))
-            filename = f"img-{index:03d}{extension}"
-            image["src"] = placeholder
-            image["alt"] = str(image.get("alt") or image.get("data-alt") or "").strip()
-            for attribute in ["data-src", "data-original", "data-backsrc"]:
-                image.attrs.pop(attribute, None)
-            images.append(
-                {
-                    "placeholder": placeholder,
-                    "url": source_url,
-                    "filename": filename,
-                }
-            )
-
-        converted = markdownify(
-            str(root),
-            heading_style="ATX",
-            bullets="-",
-            strip=["font"],
-        )
-        return self._post_process(converted), images, warnings
+        self._normalize_code_blocks(root)
+        allowed = {
+            "p", "section", "article", "div", "span", "blockquote", "ul", "ol", "li", "hr", "br",
+            "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "figcaption", "figure",
+            "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "em", "strong", "b", "i", "del",
+            "sub", "sup", "u", "s", "mark", "img", "a",
+        }
+        for node in self._usable_nodes(root, "*"):
+            if node.name not in allowed:
+                node.unwrap()
+            elif node.name == "a":
+                href = str(node.get("href") or node.get("data-href") or node.get("data-link") or "")
+                if not re.fullmatch(r"__WX_(AUDIO|VIDEO)_\d+__", href):
+                    href = absolute(href, media.page)
+                node.attrs = {"href": href} if href else {}
+            elif node.name != "img":
+                node.attrs = {}
+        root.attrs = {}
+        return self._post_process(markdownify(str(root), heading_style="ATX", bullets="-"))
 
     @staticmethod
     def _is_usable_tag(node: Any) -> bool:
@@ -473,21 +413,6 @@ class WechatAdapter(PlatformAdapter):
             index = end
         return "\n".join(cleaned)
 
-    @staticmethod
-    def _ensure_image_references(
-        markdown: str,
-        relative_paths: list[str],
-    ) -> tuple[str, list[str]]:
-        """Keep downloaded images reachable when table conversion drops them."""
-
-        output = str(markdown or "")
-        missing = [path for path in relative_paths if path not in output]
-        if not missing:
-            return output, []
-        lines = ["", "", "## 图片资源", ""]
-        lines.extend(f"![图片]({path})" for path in missing)
-        return output.rstrip() + "\n" + "\n".join(lines) + "\n", missing
-
     def download(
         self,
         parsed: dict[str, Any],
@@ -495,81 +420,8 @@ class WechatAdapter(PlatformAdapter):
         options: dict[str, Any],
         task: TaskContext,
     ) -> Path:
-        del options
-        article = parsed.get("_article") or {}
-        markdown_template = str(article.get("markdown") or "")
-        images = article.get("images") or []
-        if not markdown_template:
-            raise ValueError("文章解析缓存已失效，请重新解析")
-
-        target_root = platform_output_dir(output_dir, self.folder_name)
-        date_dir = target_root / time.strftime("%Y-%m-%d")
-        date_dir.mkdir(parents=True, exist_ok=True)
-        base_name = safe_filename(parsed.get("title") or "wechat-article")
-        markdown_path = unique_path(date_dir / f"{base_name}.md")
-        asset_dir = date_dir / f"{markdown_path.stem}-assets"
-        if images:
-            asset_dir.mkdir(parents=True, exist_ok=True)
-
-        replacements: dict[str, str] = {}
-        relative_paths: list[str] = []
-        source_url = parsed.get("final_url") or parsed.get("source_url") or ""
-        task.update(open_path=str(date_dir), total_items=len(images) + 1)
-
-        for position, image in enumerate(images, start=1):
-            task.update(
-                current=image["filename"],
-                current_index=position,
-                percent=int((position - 1) / max(len(images) + 1, 1) * 100),
-            )
-            try:
-                response = self.session.get(
-                    image["url"],
-                    headers={"Referer": source_url},
-                    timeout=(10, 50),
-                )
-                response.raise_for_status()
-                extension = guess_extension(
-                    str(response.url),
-                    response.headers.get("Content-Type"),
-                    Path(image["filename"]).suffix or ".jpg",
-                )
-                image_path = unique_path(
-                    (asset_dir / image["filename"]).with_suffix(extension)
-                )
-                image_path.write_bytes(response.content)
-                relative = f"{asset_dir.name}/{image_path.name}"
-                replacements[image["placeholder"]] = relative
-                relative_paths.append(relative)
-                task.add_file(image_path)
-            except Exception as exc:
-                replacements[image["placeholder"]] = image["url"]
-                task.add_warning(f"{image['filename']} 下载失败，Markdown 保留原图链接：{exc}")
-
-        markdown = markdown_template
-        for placeholder, replacement in replacements.items():
-            markdown = markdown.replace(placeholder, replacement)
-        title = str(parsed.get("title") or markdown_path.stem).strip()
-        author = str(parsed.get("author") or "微信公众号").strip()
-        source_link = str(parsed.get("final_url") or parsed.get("source_url") or "").strip()
-        metadata = [
-            f"# {title}",
-            "",
-            f"> 公众号：{author}  ",
-        ]
-        if source_link:
-            metadata.append(f"> 原文：[{source_link}]({source_link})")
-        metadata.extend(["", "---", ""])
-        markdown = "\n".join(metadata) + markdown.lstrip()
-        markdown, missing = self._ensure_image_references(markdown, relative_paths)
-        if missing:
-            task.add_warning(
-                f"{len(missing)} 张图片原排版未保留图片节点，已追加到文末的“图片资源”小节。"
-            )
-        markdown_path.write_text(markdown, encoding="utf-8")
-        task.add_file(markdown_path)
-        task.update(percent=100, current=markdown_path.name)
-        return date_dir
+        configure_proxy(self.session, {"proxy": getattr(getattr(task, "settings", None), "proxy", options.get("proxy"))})
+        return save_archive(self.session, parsed, output_dir, task)
 
     @staticmethod
     def _find_meta(soup: BeautifulSoup, property_name: str) -> str:
@@ -591,42 +443,11 @@ class WechatAdapter(PlatformAdapter):
         return self._find_meta(soup, meta_property)
 
     @staticmethod
-    def _absolute_url(raw_url: str, base_url: str) -> str:
-        value = html.unescape(str(raw_url or "")).strip()
-        if not value or value.startswith(("javascript:", "data:")):
-            return ""
-        return urljoin(base_url, value)
-
-    def _first_node_url(
-        self,
-        node: Tag,
-        attributes: list[str],
-        page_url: str,
-    ) -> str:
-        for attribute in attributes:
-            absolute = self._absolute_url(str(node.get(attribute) or ""), page_url)
-            if absolute:
-                return absolute
-        return ""
-
-    @staticmethod
-    def _image_extension(url: str, data_type: str) -> str:
-        media_type = data_type.lower()
-        for candidate in ["png", "gif", "webp", "bmp", "svg", "jpeg", "jpg"]:
-            if candidate in media_type:
-                return ".jpg" if candidate == "jpeg" else f".{candidate}"
-        return guess_extension(url, fallback=".jpg")
-
-    @staticmethod
     def _article_id(url: str) -> str:
         parsed = urlparse(url)
         if parsed.path.startswith("/s/"):
             return parsed.path.rstrip("/").rsplit("/", 1)[-1]
-        query = parse_qs_compat(parsed.query)
-        return query.get("__biz") or query.get("mid") or "article"
-
-
-def parse_qs_compat(query: str) -> dict[str, str]:
-    from urllib.parse import parse_qs
-
-    return {key: values[0] for key, values in parse_qs(query).items() if values}
+        query = parse_qs(parsed.query)
+        if query.get("mid"):
+            return "-".join(query[key][0] for key in ("__biz", "mid", "idx") if query.get(key))
+        return hashlib.sha256(url.encode()).hexdigest()[:20]

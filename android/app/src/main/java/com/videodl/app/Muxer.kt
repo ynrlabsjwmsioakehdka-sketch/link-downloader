@@ -1,6 +1,7 @@
 package com.videodl.app
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -86,6 +87,36 @@ object Muxer {
         } finally {
             sources.forEach { it.extractor.release() }
             runCatching { muxer.release() }
+        }
+    }
+}
+
+/** Android 归档路径只使用系统提取器与封装器。没有画面的 MP4 不能作为视频提交。 */
+object ArticleMuxer {
+    fun merge(video: String, audio: String, output: String) = Muxer.merge(File(video), File(audio), File(output))
+    fun remux(input: String, output: String) = Muxer.remux(File(input), File(output))
+    fun check_video(path: String): Boolean {
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(path)
+            (0 until ex.trackCount).any { track ->
+                val format = ex.getTrackFormat(track)
+                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") != true ||
+                    format.getInteger(MediaFormat.KEY_WIDTH, 0) <= 0 ||
+                    format.getInteger(MediaFormat.KEY_HEIGHT, 0) <= 0 ||
+                    MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format) == null
+                ) return@any false
+                // A container can declare a video track but contain no actual frames.
+                ex.selectTrack(track)
+                try {
+                    ex.seekTo(0, MediaExtractor.SEEK_TO_NEXT_SYNC)
+                    ex.sampleSize > 0 && ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                } finally { ex.unselectTrack(track) }
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            ex.release()
         }
     }
 }

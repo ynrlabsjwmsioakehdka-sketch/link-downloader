@@ -9,6 +9,10 @@ from typing import Any
 from ms_vendor.core.tasks import TaskContext
 
 
+class ParseRejected(ValueError):
+    """来源明确拒绝请求或返回了其他作品。停止自动回退，保留具体原因。"""
+
+
 class PlatformAdapter(ABC):
     platform_id = ""
     name = ""

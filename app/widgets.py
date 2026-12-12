@@ -70,6 +70,7 @@ class CoverView(QWidget):
         self.update()
 
     def set_placeholder(self, text):
+        self._pm = None
         self._text = text
         self.update()
 
@@ -140,6 +141,7 @@ class ThumbLoader(QObject):
     def __init__(self, get_proxy, parent=None):
         super().__init__(parent)
         self.get_proxy = get_proxy
+        self._worker = threading.local()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='thumb')
         self.pixmaps = OrderedDict()     # url -> 缩略图（最近用过的在后面）
         self.failed = set()
@@ -225,7 +227,12 @@ class ThumbLoader(QObject):
         headers = {'User-Agent': UA}
         if referer:
             headers['Referer'] = referer
-        with requests.get(url, headers=headers, timeout=timeout, stream=True,
+        session = getattr(self._worker, 'session', None)
+        if session is None:
+            self._worker.session = session = requests.Session()
+        # Keep TCP/TLS connections but never carry response cookies into a different cover.
+        session.cookies.clear()
+        with session.get(url, headers=headers, timeout=timeout, stream=True,
                           proxies={'http': proxy, 'https': proxy} if proxy else None) as r:
             r.raise_for_status()
             if int(r.headers.get('Content-Length') or 0) > MAX_COVER_BYTES:
@@ -284,6 +291,13 @@ def cover_url(info):
         thumbs = [t for t in info.get('thumbnails') or [] if t.get('url')]
         if thumbs:
             url = thumbs[-1]['url']
+    if not url:
+        material = info.get('material_parsed') or {}
+        images = material.get('assets') or info.get('vd_gallery') or []
+        url = material.get('cover') or next((a.get('url') for a in images
+            if isinstance(a, dict) and a.get('type', 'image') in ('image', 'cover') and a.get('url')), '')
+    if not isinstance(url, str):
+        return ''
     if url.startswith('//'):
         url = 'https:' + url
     elif url.startswith('http://') and 'hdslb.com' in url:
@@ -317,12 +331,12 @@ def save_cover_bytes(data, out_dir, title):
 class CoverDialog(QDialog):
     """封面大图预览，可保存或复制。"""
 
-    def __init__(self, data, title, out_dir, parent=None):
+    def __init__(self, data, title, out_dir, parent=None, decoded=None):
         super().__init__(parent)
         self.setWindowTitle('封面预览')
         self.data, self.title, self.out_dir = data, title, out_dir
         self.saved_path = None
-        img = QImage.fromData(data)
+        img = decoded if decoded is not None else QImage.fromData(data)
         self.img = img
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 16, 16, 12)

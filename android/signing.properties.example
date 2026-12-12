@@ -1,0 +1,8 @@
+# 仅供本地正式签名。将此模板复制到仓库外，用 UTF-8 保存。
+# WANXIANG_ANDROID_KEYSTORE_PROPERTIES 指向复制后的配置文件。
+# storeFile 可用绝对路径或相对配置文件路径。Windows 建议使用正斜杠。
+# 不要提交填写后的文件。不要将密码写入命令行、Gradle 脚本或日志。
+storeFile=
+storePassword=
+keyAlias=
+keyPassword=

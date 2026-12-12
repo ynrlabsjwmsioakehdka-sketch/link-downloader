@@ -110,13 +110,19 @@ private val ROW_H = 40.dp
 @Composable
 private fun rowPad(lineHeight: TextUnit): Dp = with(LocalDensity.current) { ((ROW_H - lineHeight.toDp()) / 2).coerceAtLeast(0.dp) }
 
-/** 打开下载好的网盘文件：先让系统登记到媒体库，再用对应的 App 打开 */
+/** 注册到媒体库后优先交给当前应用的查看器。 */
 fun openPanFile(ctx: Context, path: String, vm: MainViewModel) {
     if (!File(path).exists()) { vm.toast("文件已被移动或删除"); return }
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(path.substringAfterLast('.', "").lowercase()) ?: "*/*"
+    val ext = path.substringAfterLast('.', "").lowercase()
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: Storage.mimeOf(ext)
     val main = Handler(Looper.getMainLooper())
     MediaScannerConnection.scanFile(ctx, arrayOf(path), arrayOf(mime)) { _, uri ->
         main.post {
+            if (uri != null && (mime.substringBefore('/') in setOf("audio", "video", "image", "text") ||
+                    ext in setOf("ass", "srt", "vtt", "json", "xml", "lrc"))) {
+                vm.viewer = HistoryRecord(-1, File(path).name, "网盘", "", uri.toString(), 0, 0.0, "", true)
+                return@post
+            }
             if (uri == null) { vm.toast("文件在「下载/${path.substringAfter("/Download/")}」"); return@post }
             runCatching {
                 ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
@@ -126,7 +132,7 @@ fun openPanFile(ctx: Context, path: String, vm: MainViewModel) {
     }
 }
 
-/** 打开系统的「下载」文件夹（网盘文件在「下载/链接解析下载器/网盘」里） */
+/** 打开系统的「下载」文件夹（网盘文件在「下载/WanxiangDownloader/网盘」里） */
 fun openDownloads(ctx: Context, vm: MainViewModel) {
     runCatching {
         ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

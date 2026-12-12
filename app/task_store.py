@@ -32,6 +32,10 @@ def _clean(d):
 
 def slim_info(info, option):
     """这个任务续传需要的视频信息（不含 Cookie）。"""
+    if info.get('material_platform'):
+        # 文章、临时媒体地址和鉴权参数只放内存，重启后用分享链接重建。
+        return {k: info[k] for k in ('id', 'title', 'extractor_key', 'webpage_url', 'material_platform',
+                                     'material_source', 'material_article', 'material_summary') if k in info}
     out = _clean(info)
     ids = {fid for fid, _ in option.streams or []}
     formats = info.get('formats') or []
@@ -59,7 +63,7 @@ def _snapshot(tasks):
         items.append({
             'video': {'url': v.url, 'info': slim[1], 'title': v.title, 'platform': v.platform,
                       'duration': v.duration, 'uploader': v.uploader, 'locked': v.locked},
-            'option': asdict(t.option),
+            'option': asdict(t.option), 'material_id': getattr(t, 'material_id', ''),
             'out_dir': t.out_dir, 'save_cover': t.save_cover, 'save_subs': t.save_subs,
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
@@ -165,6 +169,7 @@ def load():
             t.progress = it.get('progress', 0.0)
             t.downloaded = it.get('downloaded', 0)
             t.total = it.get('total', 0)
+            t.material_id = str(it.get('material_id') or '')
             t.status = core.PAUSED
             tasks.append(t)
         except (KeyError, TypeError):

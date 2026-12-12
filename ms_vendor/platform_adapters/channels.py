@@ -1,31 +1,43 @@
-"""WeChat Channels official share/preview API adapter."""
+"""WeChat Channels official share and preview response adapter."""
+
 import html
 import re
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-from ms_vendor.core.video_download import USER_AGENT, download_video
-from ms_vendor.platform_adapters.base import PlatformAdapter
+from ms_vendor.core.http import TIMEOUT, USER_AGENT, configure_proxy, metadata_session
+from ms_vendor.core.media import download_assets
+from ms_vendor.platform_adapters.base import ParseRejected, PlatformAdapter
 
 
 FEED_API = 'https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info'
+ORIGIN = 'https://channels.weixin.qq.com'
+
+
+def _playable_url(url, cover):
+    if not isinstance(url, str) or not url.startswith(('https://', 'http://')) or url == cover:
+        return False
+    try:
+        parsed = urlparse(url)
+        return bool(parsed.hostname and not parsed.username and not parsed.password and
+                    not re.search(r'\.(?:jpg|jpeg|png|webp|gif|avif|bmp)$', parsed.path, re.I))
+    except ValueError:
+        return False
 
 
 class ChannelsAdapter(PlatformAdapter):
     platform_id = 'channels'
     name = '微信视频号'
     short_name = folder_name = '视频号'
-    accent = '#ed9c20'
-    description = '登录腾讯元宝后解析官方视频号接口，登录一次长期有效；也可用微信播放采集作为备用方式。'
-    placeholder = '粘贴视频号分享链接：https://weixin.qq.com/sph/...'
-    options = [{'id': 'source_mode', 'type': 'select', 'label': '解析方式', 'default': 'yuanbao',
-                'choices': [{'value': 'yuanbao', 'label': '腾讯元宝 · 登录解析（推荐）'},
-                            {'value': 'http', 'label': '官方公开接口（仅元数据）'}]}]
-    pattern = re.compile(r'https?://(?:weixin\.qq\.com/sph/[a-zA-Z0-9]+|channels\.weixin\.qq\.com/finder-preview/pages/(?:feed|sph)\?[^\s<>"\']+)', re.I)
+    description = '解析微信官网提供的视频号分享与预览。'
+    placeholder = '粘贴视频号分享链接，例如 https://weixin.qq.com/sph/...'
+    pattern = re.compile(
+        r'https?://(?:weixin\.qq\.com/sph/[a-zA-Z0-9_-]+'
+        r'|channels\.weixin\.qq\.com/(?:finder-preview|web)/pages/(?:feed|sph)\?[^\s<>"\']+)', re.I)
 
     def can_handle(self, text):
-        return bool(self.pattern.search(text or '') or re.fullmatch(r'capture://[a-f0-9]{20}', text or ''))
+        return bool(self.pattern.search(text or ''))
 
     def extract_url(self, text):
         match = self.pattern.search(html.unescape(text or '').replace('\\&', '&').replace('\\_', '_'))
@@ -34,72 +46,66 @@ class ChannelsAdapter(PlatformAdapter):
         return match.group().rstrip('。，,;；!！)]}）')
 
     def parse(self, share_text, options=None):
-        if re.fullmatch(r'capture://[a-f0-9]{20}', share_text):
-            from ms_vendor.core.channels_capture import capture_service
-            return self.parse_capture(capture_service.get(share_text.split('://')[1]))
         url = self.extract_url(share_text)
-        mode = (options or {}).get('source_mode', 'yuanbao')
-        if mode == 'yuanbao':
-            from ms_vendor.core.video_browser import read_channels_profile
-            return self.parse_profile(read_channels_profile(url), url)
         parsed_url = urlparse(url)
         query = parse_qs(parsed_url.query)
-        body = {'baseReq': {'generalToken': query.get('token', [''])[0]}}
+        body = {'baseReq': {}}
         if query.get('eid'):
             body['exportId'] = query['eid'][0]
+        elif query.get('id'):
+            body['shortUri'] = query['id'][0]
+        elif parsed_url.hostname == 'weixin.qq.com':
+            body['shortUri'] = parsed_url.path.rstrip('/').split('/')[-1]
         else:
-            body['shortUri'] = query.get('id', [parsed_url.path.rstrip('/').split('/')[-1]])[0]
+            raise ValueError('分享地址缺少视频号作品编号')
         referer = url if parsed_url.hostname == 'channels.weixin.qq.com' else (
-            'https://channels.weixin.qq.com/finder-preview/pages/sph?' + urlencode({'id': body['shortUri']}))
+            ORIGIN + '/finder-preview/pages/sph?' + urlencode({'id': body['shortUri']}))
         try:
-            with requests.post(FEED_API, json=body, timeout=(15, 35),
-                               headers={'User-Agent': USER_AGENT, 'Referer': referer,
-                                        'Origin': 'https://channels.weixin.qq.com'}) as response:
-                response.raise_for_status()
-                payload = response.json()
-            return self.parse_profile(payload, url)
-        except (requests.RequestException, ValueError) as exc:
-            if isinstance(exc, requests.RequestException):
-                raise ValueError('视频号请求失败，请检查网络后重试') from exc
-            raise
+            with metadata_session() as session:
+                configure_proxy(session, options)
+                with session.post(FEED_API, json=body, timeout=TIMEOUT,
+                                  headers={'Referer': referer, 'Origin': ORIGIN}) as response:
+                    if response.status_code in (401, 403):
+                        raise ParseRejected('视频号拒绝公开访问，请在微信内确认观看权限')
+                    if response.status_code == 429:
+                        raise ParseRejected('视频号请求过于频繁，请稍后重试')
+                    response.raise_for_status()
+                    try:
+                        payload = response.json()
+                    except ValueError as exc:
+                        raise ParseRejected('视频号未返回作品数据，请在微信内确认分享链接是否有效') from exc
+        except requests.RequestException as exc:
+            raise ValueError('视频号请求失败，请检查网络后重试') from exc
+        return self.parse_profile(payload, url)
 
     def parse_profile(self, payload, source_url):
-        if payload.get('errCode') not in (None, 0):
-            raise ValueError('视频号接口拒绝访问：请使用默认的“微信扫码 · 官方网页解析”后重试')
-        data = payload.get('data') or {}
-        feed = data.get('feedInfo') or {}
-        codec = feed.get('h264VideoInfo') or feed.get('h265VideoInfo') or {}
-        url = codec.get('videoUrl') or feed.get('videoUrl') or feed.get('originVideoUrl')
-        if not url:
-            # Anonymous feed requests are metadata-only by WeChat's policy: the
-            # server still answers errCode 0 with cover/description but omits
-            # the video info, signalling the restriction via data.errMsg.
-            notice = data.get('errMsg') if isinstance(data.get('errMsg'), dict) else {}
-            server_title = str((notice or {}).get('title') or '').strip()
-            detail = '，接口提示“' + server_title + '”' if server_title else ''
-            raise ValueError('官方接口只返回了封面' + detail +
-                             '：匿名请求无法取得视频文件。请使用默认的“腾讯元宝登录解析”'
-                             '（在打开的窗口登录一次），或使用“微信播放采集”。')
-        if not url.startswith(('https://', 'http://')):
-            raise ValueError('视频号返回了无效的视频地址')
+        if not isinstance(payload, dict) or payload.get('errCode') not in (None, 0, '0'):
+            raise ParseRejected('视频号未开放预览，请在微信内确认作品状态与观看权限')
+        data = payload.get('data')
+        feed = data.get('feedInfo') if isinstance(data, dict) else None
+        if not isinstance(feed, dict):
+            raise ParseRejected('视频号未返回作品数据，请在微信内确认分享链接是否有效')
+        cover = feed.get('coverUrl')
+        # A successful preview can be just the cover and description. Only
+        # explicit playback fields qualify. Keep AVC ahead of HEVC.
+        stream = next(((codec, url) for codec in (feed.get('h264VideoInfo'), feed.get('h265VideoInfo'), feed)
+                       if isinstance(codec, dict) for url in (codec.get('videoUrl'), codec.get('originVideoUrl'))
+                       if _playable_url(url, cover)), None)
+        if not stream:
+            reason = '仅返回封面' if cover else '未提供播放地址'
+            raise ParseRejected(f'视频号公开预览{reason}，无法下载视频。请在微信内确认播放权限')
+        codec, url = stream
+        author, scene = data.get('authorInfo'), data.get('sceneInfo')
         return {'success': True, 'platform': self.platform_id, 'content_type': 'video',
                 'title': feed.get('description') or '视频号视频',
-                'author': (data.get('authorInfo') or {}).get('nickname', ''),
-                'work_id': (data.get('sceneInfo') or {}).get('dynamicExportId', ''),
+                'author': author.get('nickname', '') if isinstance(author, dict) else '',
+                'work_id': scene.get('dynamicExportId', '') if isinstance(scene, dict) else '',
                 'cover': feed.get('coverUrl'), 'source_url': source_url,
                 'asset_count': 1, 'warnings': [],
+                '_request_headers': {'Referer': ORIGIN + '/', 'Origin': ORIGIN, 'User-Agent': USER_AGENT},
                 'assets': [{'type': 'video', 'index': 1, 'url': url,
                             'decode_key': codec.get('decodeKey') or feed.get('decodeKey'),
                             'preview_url': feed.get('coverUrl'), 'filename': 'video.mp4'}]}
 
     def download(self, parsed, output_dir, options, task):
-        return download_video(parsed, output_dir, self.folder_name, task)
-
-    def parse_capture(self, item):
-        return {'success': True, 'platform': self.platform_id, 'content_type': 'video',
-                'title': item['title'], 'author': '微信播放采集', 'work_id': item['id'],
-                'cover': item['cover'], 'source_url': 'https://channels.weixin.qq.com/',
-                'asset_count': 1, 'warnings': [],
-                'assets': [{'type': 'video', 'index': 1, 'url': item['url'],
-                            'decode_key': item['decode_key'], 'preview_url': item['cover'],
-                            'filename': 'video.mp4'}]}
+        return download_assets(parsed, output_dir, options, task)

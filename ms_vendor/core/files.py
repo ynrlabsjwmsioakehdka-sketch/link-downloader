@@ -8,13 +8,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\n\r\t]+')
+INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
 def safe_filename(value: str, fallback: str = "download", limit: int = 88) -> str:
     normalized = INVALID_FILENAME.sub("_", value or "")
     normalized = re.sub(r"\s+", " ", normalized).strip(" .")
-    return (normalized or fallback)[:limit]
+    name = (normalized or fallback)[:limit].rstrip(" .")
+    if re.fullmatch(r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", name.split(".")[0]):
+        return "_" + name
+    return name
 
 
 def unique_path(path: Path) -> Path:

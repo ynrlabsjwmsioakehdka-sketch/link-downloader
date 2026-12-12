@@ -9,15 +9,16 @@ from __future__ import annotations
 import html
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from ms_vendor.core.files import guess_extension, platform_output_dir, safe_filename, unique_path
+from ms_vendor.core.http import TIMEOUT, USER_AGENT, configure_proxy, metadata_session
+from ms_vendor.core.media import download_assets
 from ms_vendor.core.tasks import TaskContext
+from bs4 import BeautifulSoup
 from ms_vendor.platform_adapters.base import PlatformAdapter
 
 
@@ -41,30 +42,8 @@ class DoubaoAdapter(PlatformAdapter):
         r"|s/[A-Za-z0-9_-]+|video-sharing\?[^\s\"'<>]+)",
         re.IGNORECASE,
     )
-    _page_patterns = [
-        re.compile(
-            r'data-script-src="modern-run-router-data-fn"\s+data-fn-args="(.*?)"\s+nonce="',
-            re.DOTALL,
-        ),
-        re.compile(
-            r'data-script-src="modern-run-window-fn"\s+'
-            r'data-fn-name="mergeLoaderData"\s+data-fn-args="(.*?)"\s+nonce="',
-            re.DOTALL,
-        ),
-    ]
-
-    def __init__(self) -> None:
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/143.0.0.0 Safari/537.36"
-                ),
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
-            }
-        )
+    def __init__(self):
+        self.session = metadata_session()
 
     def can_handle(self, text: str) -> bool:
         return bool(self._url_pattern.search(html.unescape(text or "")))
@@ -85,16 +64,16 @@ class DoubaoAdapter(PlatformAdapter):
         share_text: str,
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del options
+        configure_proxy(self.session, options)
         urls = self._extract_urls(share_text)
         assets: list[dict[str, Any]] = []
         warnings: list[str] = []
 
-        for source_url in urls:
+        for sequence, source_url in enumerate(urls, 1):
             try:
-                assets.extend(self._parse_url(source_url, len(assets)))
+                assets.extend(self._parse_url(source_url, len(assets), warnings))
             except Exception as exc:
-                warnings.append(f"{source_url}：{exc}")
+                warnings.append(f"第 {sequence} 个分享链接解析失败（{type(exc).__name__}）")
 
         if not assets:
             details = "；".join(warnings) if warnings else "链接中没有找到素材"
@@ -145,18 +124,23 @@ class DoubaoAdapter(PlatformAdapter):
             "source_urls": urls,
             "final_url": urls[0],
             "warnings": warnings,
+            "_request_headers": {
+                "Referer": "https://www.doubao.com/", "Origin": "https://www.doubao.com",
+                "User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9",
+            },
         }
 
-    def _parse_url(self, url: str, offset: int) -> list[dict[str, Any]]:
+    def _parse_url(self, url: str, offset: int, warnings: list[str]) -> list[dict[str, Any]]:
         parsed_url = urlparse(url)
         source_title = ""
         source_author = ""
         if parsed_url.path.startswith("/s/"):
-            response = self.session.get(url, timeout=(10, 35), allow_redirects=True)
+            response = self.session.get(url, timeout=TIMEOUT, allow_redirects=True)
             response.raise_for_status()
             redirected = str(response.url)
-            if redirected != url and self._url_pattern.search(redirected):
-                return self._parse_url(redirected, offset)
+            if (redirected != url and self._url_pattern.match(redirected)
+                    and not urlparse(redirected).path.startswith("/s/")):
+                return self._parse_url(redirected, offset, warnings)
             # Some short links render the same page data without a redirect.
             # Feed it through the normal page-data extractors before giving up.
             images = self._extract_images(response.text)
@@ -171,18 +155,19 @@ class DoubaoAdapter(PlatformAdapter):
             try:
                 share_data = self._request_thread_share(url)
                 images = self._extract_images_from_data(share_data)
-                video_ids = self._extract_video_ids(
-                    json.dumps(share_data, ensure_ascii=False)
-                )
+                video_ids = list(dict.fromkeys(
+                    node["vid"] for node in self._walk_json(share_data)
+                    if isinstance(node, dict) and isinstance(node.get("vid"), str) and node["vid"]
+                ))
                 source_title, source_author = self._share_metadata(share_data)
-            except Exception:
+            except (requests.RequestException, ValueError):
                 # Older links and links protected by a generated msToken may
                 # reject the snapshot API. The public landing page remains a
                 # useful compatibility path for those variants.
                 pass
 
             if not images and not video_ids:
-                response = self.session.get(url, timeout=(10, 35), allow_redirects=True)
+                response = self.session.get(url, timeout=TIMEOUT, allow_redirects=True)
                 response.raise_for_status()
                 page_html = response.text
                 images = self._extract_images(page_html)
@@ -215,7 +200,11 @@ class DoubaoAdapter(PlatformAdapter):
             )
 
         for video_id in video_ids:
-            video = self._get_video_info(video_id)
+            try:
+                video = self._get_video_info(video_id)
+            except (requests.RequestException, ValueError) as exc:
+                warnings.append(f"豆包未返回可用视频，已保留其余素材（{type(exc).__name__}）")
+                continue
             assets.append(
                 {
                     "type": "video",
@@ -277,7 +266,7 @@ class DoubaoAdapter(PlatformAdapter):
                 request_url,
                 params={**common_params, **body},
                 headers=headers,
-                timeout=(10, 35),
+                timeout=TIMEOUT,
             )
         else:
             response = self.session.post(
@@ -285,7 +274,7 @@ class DoubaoAdapter(PlatformAdapter):
                 params=common_params,
                 headers=headers,
                 json=body,
-                timeout=(10, 35),
+                timeout=TIMEOUT,
             )
         response.raise_for_status()
         payload = response.json()
@@ -308,19 +297,17 @@ class DoubaoAdapter(PlatformAdapter):
         return title, author
 
     def _extract_images(self, page_html: str) -> list[dict[str, Any]]:
-        page_data: Any = None
-        for pattern in self._page_patterns:
-            match = pattern.search(page_html)
-            if not match:
+        soup = BeautifulSoup(page_html, "html.parser")
+        roots = []
+        for element in soup.select("[data-fn-args]"):
+            if (element.get("data-script-src") != "modern-run-router-data-fn" and
+                    element.get("data-fn-name") != "mergeLoaderData"):
                 continue
             try:
-                page_data = json.loads(html.unescape(match.group(1)))
-                break
+                roots.append(json.loads(element["data-fn-args"]))
             except json.JSONDecodeError:
                 continue
-        if page_data is None:
-            return []
-        return self._extract_images_from_data(page_data)
+        return self._extract_images_from_data(roots)
 
     def _extract_images_from_data(self, page_data: Any) -> list[dict[str, Any]]:
         images: list[dict[str, Any]] = []
@@ -332,7 +319,7 @@ class DoubaoAdapter(PlatformAdapter):
             if not isinstance(raw, dict):
                 continue
             image_url = html.unescape(str(raw.get("url") or ""))
-            if not image_url or image_url in seen_urls:
+            if not image_url.startswith(("https://", "http://")) or image_url in seen_urls:
                 continue
             seen_urls.add(image_url)
             normalized = dict(raw)
@@ -359,8 +346,11 @@ class DoubaoAdapter(PlatformAdapter):
 
     @staticmethod
     def _extract_video_ids(page_html: str) -> list[str]:
-        candidates = re.findall(r'\{\\"vid\\":\\"(.*?)\\"', page_html)
-        candidates.extend(re.findall(r'"vid"\s*:\s*"([^"]+)"', page_html))
+        page_html = html.unescape(page_html)
+        # Nested JSON strings may contain spacing, escaped quotes and other
+        # fields before vid. Restrict each match to one identifier.
+        candidates = re.findall(r'"vid"\s*:\s*"([A-Za-z0-9_-]+)"',
+                                page_html.replace(chr(92) + '"', '"'))
         return list(dict.fromkeys(candidates))
 
     def _get_video_info(self, video_id: str) -> dict[str, Any]:
@@ -380,14 +370,16 @@ class DoubaoAdapter(PlatformAdapter):
             params=params,
             headers={"Origin": "https://www.doubao.com"},
             json={"key": video_id},
-            timeout=(10, 35),
+            timeout=TIMEOUT,
         )
         response.raise_for_status()
         payload = response.json()
         try:
             data = payload["data"]
             media = data["original_media_info"]
-            meta = media["meta"]
+            meta = media.get("meta") or {}
+            if not str(media.get("main_url") or "").startswith(("https://", "http://")):
+                raise ValueError("豆包未提供公开视频直链")
             return {
                 "url": media["main_url"],
                 "poster_url": data.get("poster_url"),
@@ -402,7 +394,7 @@ class DoubaoAdapter(PlatformAdapter):
     @staticmethod
     def _work_id(url: str) -> str:
         parsed = urlparse(url)
-        if "/thread/" in parsed.path:
+        if parsed.path.startswith(("/thread/", "/s/")):
             return parsed.path.rstrip("/").rsplit("/", 1)[-1]
         return parse_qs(parsed.query).get("video_id", ["video"])[0]
 
@@ -413,107 +405,4 @@ class DoubaoAdapter(PlatformAdapter):
         options: dict[str, Any],
         task: TaskContext,
     ) -> Path:
-        del options
-        assets = parsed.get("assets") or []
-        if not assets:
-            raise ValueError("解析结果中没有可下载素材")
-
-        target_root = platform_output_dir(output_dir, self.folder_name)
-        folder_name = safe_filename(parsed.get("title") or "豆包素材")
-        material_dir = unique_path(target_root / folder_name)
-        material_dir.mkdir(parents=True, exist_ok=True)
-        task.update(open_path=str(material_dir), total_items=len(assets))
-        saved: list[str] = []
-
-        for position, asset in enumerate(assets, start=1):
-            filename = safe_filename(
-                asset.get("filename") or f"豆包素材_{position:02d}",
-                f"豆包素材_{position:02d}",
-            )
-            task.update(
-                current=filename,
-                current_index=position,
-                percent=int((position - 1) / max(len(assets), 1) * 100),
-            )
-            try:
-                output_path = self._download_asset(
-                    asset,
-                    material_dir,
-                    filename,
-                    position,
-                    len(assets),
-                    task,
-                )
-            except Exception as exc:
-                task.add_warning(f"{filename} 下载失败：{exc}")
-                continue
-            saved.append(str(output_path))
-            task.add_file(output_path)
-
-        if not saved:
-            raise RuntimeError("豆包素材全部下载失败")
-
-        metadata_path = material_dir / "metadata.json"
-        metadata_path.write_text(
-            json.dumps(
-                {
-                    "platform": self.platform_id,
-                    "title": parsed.get("title"),
-                    "source_urls": parsed.get("source_urls") or [parsed.get("source_url")],
-                    "asset_count": len(assets),
-                    "saved_files": saved,
-                    "parser_attribution": "Based on ihmily/doubao-nomark (MIT)",
-                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        task.add_file(metadata_path)
-        return material_dir
-
-    def _download_asset(
-        self,
-        asset: dict[str, Any],
-        material_dir: Path,
-        filename: str,
-        position: int,
-        total_items: int,
-        task: TaskContext,
-    ) -> Path:
-        response = self.session.get(
-            asset["url"],
-            headers={"Referer": "https://www.doubao.com/"},
-            stream=True,
-            timeout=(10, 90),
-            allow_redirects=True,
-        )
-        response.raise_for_status()
-        default_extension = ".mp4" if asset.get("type") == "video" else ".jpg"
-        extension = guess_extension(
-            str(response.url),
-            response.headers.get("Content-Type"),
-            default_extension,
-        )
-        output_path = unique_path((material_dir / filename).with_suffix(extension))
-        total_bytes = int(response.headers.get("Content-Length") or 0)
-        downloaded = 0
-        with output_path.open("wb") as handle:
-            for chunk in response.iter_content(chunk_size=256 * 1024):
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                downloaded += len(chunk)
-                item_progress = downloaded / total_bytes if total_bytes else 0
-                overall = ((position - 1) + item_progress) / max(total_items, 1)
-                task.update(
-                    percent=min(99, int(overall * 100)),
-                    current=output_path.name,
-                    downloaded_bytes=downloaded,
-                    total_bytes=total_bytes,
-                )
-        if output_path.stat().st_size == 0:
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError("服务器返回了空文件")
-        return output_path
+        return download_assets(parsed, output_dir, options, task)

@@ -1,7 +1,7 @@
 """软件更新的界面（电脑版）。
 
 - UpdateHint：侧边栏左下角头像上方的小条「新版本 2.5.0 · 查看」。启动时查到新版本只显示它，不弹窗。
-- UpdateDialog：点开后的更新窗口。顶部是星芒图标、「链接解析下载器 x.y.z」和一行灰色小字（当前版本 · 发布日期 ·
+- UpdateDialog：点开后的更新窗口。顶部是星芒图标、「万象下载器 x.y.z」和一行灰色小字（当前版本 · 发布日期 ·
   安装包大小）；中间是按「新功能 / 改进 / 修复」分组的更新内容（多了在窗口里滚动，不截断）；底部是
   「下载并安装 / 以后再说 / 跳过此版本」和「在 GitHub 查看完整说明」。
 - 应用内更新：点「下载并安装」后在窗口里显示进度，下载 -windows-setup.exe，用 GitHub 给出的 sha256 核对，
@@ -68,8 +68,7 @@ def installed_copy():
 
 
 def can_install(rel):
-    return bool(installed_copy() and rel.get('digest') and rel.get('download')
-                and (rel.get('name') or '').endswith('-setup.exe'))
+    return installed_copy() and app_update.valid_installer(rel)
 
 
 def clean_downloads():
@@ -79,7 +78,7 @@ def clean_downloads():
     except OSError:
         return
     for name in names:
-        m = re.match(r'LinkDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.part)?$', name)
+        m = re.match(r'WanxiangDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.part)?$', name)
         if m and (m.group(2) or app_update._norm(m.group(1)) <= app_update._norm(APP_VERSION)):
             try:
                 os.remove(os.path.join(UPDATE_DIR, name))
@@ -231,7 +230,7 @@ class UpdateDialog(ui.Dialog):
             b.clicked.disconnect()
             b.clicked.connect(fn)
         if not self.direct and getattr(sys, 'frozen', False) and installed_copy():
-            self._set_status('GitHub 没有给出这个安装包的校验值，为安全起见不自动安装：请到下载页手动下载。')
+            self._set_status('这个版本缺少安装包或有效校验值，请到下载页手动下载。')
         self.sig = _Sig()
         self.sig.progress.connect(self._on_progress)
         self.sig.done.connect(self._on_done)
@@ -251,6 +250,7 @@ class UpdateDialog(ui.Dialog):
                 if not first:
                     v.addSpacing(10)
                 t = QLabel(sec['title'])
+                t.setTextFormat(Qt.PlainText)
                 t.setObjectName('updGroup')
                 v.addWidget(t)
                 v.addSpacing(2)

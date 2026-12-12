@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>发送到万象下载器</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <header><strong>万象下载器</strong><span id="state" role="status">正在连接</span></header>
+  <main>
+    <section id="current">
+      <div class="line">
+        <span class="label">当前作品</span>
+        <span id="platform"></span>
+      </div>
+      <p id="address">正在识别作品…</p>
+    </section>
+    <p id="hint" hidden></p>
+    <button id="send" type="button" disabled>发送到电脑</button>
+    <button id="retry" type="button" hidden>立即重试</button>
+    <output id="status" role="status"></output>
+  </main>
+  <footer>仅发送所选链接。在「设置 › 浏览器扩展」管理授权。</footer>
+</body>
+</html>

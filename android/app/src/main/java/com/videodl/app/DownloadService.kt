@@ -144,12 +144,13 @@ object Notifier {
 
     fun done(ctx: Context, task: DownloadTask) {
         val uri = task.savedUri ?: return
-        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, task.mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        val pi = PendingIntent.getActivity(ctx, task.id.toInt(), view, PendingIntent.FLAG_IMMUTABLE)
+        val view = Intent(ctx, MainActivity::class.java).setAction(LocalFiles.PREVIEW)
+            .putExtra("saved", uri.toString()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pi = PendingIntent.getActivity(ctx, uri.hashCode(), view,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         post(ctx, task, NotificationCompat.Builder(ctx, CH_RESULT)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("下载完成 · ${task.tag}")
+            .setContentTitle("下载完成 · ${task.savedTag}" + if (task.burned) DownloadTask.DANMAKU_SUFFIX else "")
             .setContentText(task.title)
             .setContentIntent(pi)
             .setAutoCancel(true))

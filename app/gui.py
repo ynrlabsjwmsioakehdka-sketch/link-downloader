@@ -1,4 +1,7 @@
 import datetime
+from collections import deque
+from copy import deepcopy
+from .desktop_jobs import Pages, ProgressGate
 import json
 import logging
 import os
@@ -24,20 +27,15 @@ from PySide6.QtWidgets import (
 
 from . import (
     collection, comments,
-    APP_NAME, APP_VERSION, avatar, bilibili, core, core_update, greetings, icons, pan, proc_job, runtime_update,
+    APP_NAME, APP_VERSION, APP_ID, GITHUB_URL, avatar, bilibili, core, core_update, greetings, icons, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
-from .bili_dialog import BiliLoginDialog
 from .config import DATA, ROOT, Settings, ffmpeg_dir
-from .episode_dialog import EpisodeDialog
 from .folder_dialog import FolderDialog, TextDialog
 from .cloud_ui import CloudMixin, task_cloud_text
 from .pan_ui import PanMixin
-from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
-from .section_dialog import SectionDialog
-from .settings_dialog import SettingsPanel
 from .theme import c
 from .titlebar import CAPTION_W, TITLE_H, Frameless
 from .sniff_ui import SniffMixin
@@ -49,7 +47,6 @@ from .widgets import CoverDialog, CoverView, ElidedLabel, ThumbLoader, cover_url
 
 log = logging.getLogger('app')
 
-GITHUB_URL = 'https://github.com/MoyerZhang-Claude/link-downloader'
 RETRY_PATH = os.path.join(DATA, 'retry_urls.json')     # 更新内核后重启：要自动重新解析的链接
 
 # 输入框下方的清晰度预设：(键, 名称, 取值, 说明)
@@ -210,6 +207,11 @@ class Bridge(QObject):
     app_update = Signal(object)
 
 
+def can_clip(video):
+    return (not video.info.get('material_platform') and not core.is_gallery(video.info)
+            and any(opt.kind == 'video' for opt in video.options))
+
+
 class ResultRow:
     def __init__(self, token, url):
         self.token = token
@@ -245,6 +247,12 @@ class ResultRow:
 
 class ResultCard(Card):
     """一条解析结果：上半部分随解析状态重建，下半部分是这个视频的下载进度（一直保留）。"""
+
+    activated = Signal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.activated.emit()
 
     def __init__(self):
         super().__init__(radius=16)
@@ -314,6 +322,7 @@ class TaskView(Card):
             h.setSpacing(14)
             url = cover_url(task.video.info)
             self.cover = CoverView(112, 63, radius=8)
+            self.cover.clicked.connect(self._view)
             self.cover.set_placeholder(task.video.platform)
             self.cover_url = url
             if win.thumbs.get(url):
@@ -353,7 +362,11 @@ class TaskView(Card):
             extras.append('字幕')
         return task.tag.replace('] [', ' · ') + ''.join(f' + {x}' for x in extras)
 
-    def mouseDoubleClickEvent(self, e):
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self._view()
+
+    def _view(self):
         if self.task.status in (core.DONE, core.EXISTS):
             self.win._open_file(self.task)
 
@@ -380,6 +393,8 @@ class TaskView(Card):
         role = {'done': 'ok', 'failed': 'err', 'paused': 'text4', 'merging': 'info'}.get(state, 'brand')
         # 片段由 ffmpeg 一次剪下来，中途没有进度可报（下完才知道多大）：进度条来回走，不显示一直不动的 0%
         clip_wait = s == core.RUNNING and bool(task.section) and not task.downloaded
+        if changed('clickable', state == 'done'):
+            self.setCursor(Qt.PointingHandCursor if state == 'done' else Qt.ArrowCursor)
         self.bar.set_state(task.progress, role, indeterminate=(s == core.MERGING or clip_wait))
 
         parts = []
@@ -431,7 +446,7 @@ class TaskView(Card):
         done = s in (core.DONE, core.EXISTS)
         b1 = {core.QUEUED: ('pause', '暂停'), core.RUNNING: ('pause', '暂停'), core.PAUSED: ('play', '继续'),
               core.FAILED: ('refresh', '重试'), core.CANCELED: ('refresh', '重试'),
-              core.DONE: ('play_circle', '打开文件'), core.EXISTS: ('play_circle', '打开文件')}.get(s, ('pause', '暂停'))
+              core.DONE: ('play_circle', '在应用内查看'), core.EXISTS: ('play_circle', '在应用内查看')}.get(s, ('pause', '暂停'))
         if changed('b1', (b1, done)):
             self.b1.color_role = 'ok' if done else None
             self.b1.set_icon(*b1)
@@ -451,10 +466,11 @@ class HistoryRow(QWidget):
     def __init__(self, win, h):
         super().__init__()
         self.win, self.h = win, h
+        self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover)
         self.setFixedHeight(62)
         # 文件还在不在：历史页是后台线程查好放在 h['exists'] 里的（下载目录在机械盘 / 移动硬盘 / 网络位置时查起来慢）
-        exists = h['exists'] if 'exists' in h else (bool(h['filepath']) and os.path.exists(h['filepath']))
+        exists = h.get('exists', bool(h['filepath']))
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 8, 10, 8)
         lay.setSpacing(12)
@@ -473,7 +489,12 @@ class HistoryRow(QWidget):
         if not exists:
             title.setStyleSheet(f'color: {c("text3").name()};')
         in_cloud = win.cloud_uploaded(h['filepath'])
-        bits = [(h['quality'] or '').replace('] [', ' · '), core.fmt_size(h['size']) if h['size'] else '',
+        from .local_media import desktop_kind
+        kind = desktop_kind(h['filepath'], h['platform'], h['quality'], h.get('count'))
+        if exists and kind in ('图文', 'AI 生图', '文章', '视频', '实况'):
+            from .local_covers import history_cover
+            lay.insertWidget(0, history_cover(win, h, kind), 0, Qt.AlignVCenter)
+        bits = [kind, (h['quality'] or '').replace('] [', ' · '), core.fmt_size(h['size']) if h['size'] else '',
                 fmt_ago(h['ts'])] + ([] if exists else ['文件已不在原位置' if not in_cloud else '本地已删除'])
         if in_cloud:
             bits.append('已传到云盘')
@@ -489,7 +510,7 @@ class HistoryRow(QWidget):
         oh.setContentsMargins(0, 0, 0, 0)
         oh.setSpacing(2)
         for icon, tip, slot, ok in (
-                ('play_circle', '打开', lambda: os.startfile(h['filepath']), exists),
+                ('play_circle', '在应用内查看', lambda: win._open_recent(h), exists),
                 ('folder', '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']), exists),
                 ('refresh', '重新解析', lambda: win._reparse_url(h['url']), True),
                 ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(h['id']), True),
@@ -515,9 +536,9 @@ class HistoryRow(QWidget):
         self.ops.setVisible(False)
         super().leaveEvent(e)
 
-    def mouseDoubleClickEvent(self, e):
-        if self.exists:
-            os.startfile(self.h['filepath'])
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.win._open_recent(self.h)
 
     def paintEvent(self, e):
         if self.underMouse():
@@ -551,7 +572,7 @@ class ParseRow(QWidget):
         col = QVBoxLayout()
         col.setSpacing(2)
         title = ElidedLabel(rec['title'] or rec['url'], 'rowLabel')
-        title.set_full_text(rec['title'] or rec['url'], f'{rec["title"]}\n{rec["url"]}\n点击重新解析')
+        title.set_full_text(rec['title'] or rec['url'], f'{rec["title"]}\n{rec["url"]}\n优先查看已下载素材，未下载时重新解析')
         sec = win.sections.get(rec['section_id']) if rec.get('section_id') else None
         bits = ['网盘分享' if pan_rec else '视频', rec['info'] or '', f'「{sec["name"]}」分区' if sec and not sec['builtin'] else '',
                 fmt_ago(rec['ts'])]
@@ -588,7 +609,7 @@ class ParseRow(QWidget):
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
-            self.win._reparse_record(self.rec)
+            self.win._view_or_reparse(self.rec)
 
     def paintEvent(self, e):
         if self.underMouse():
@@ -716,11 +737,16 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._restart_pending = False
         self._force_quit = False         # 退出时不再问「还有任务没下完」（安装新版本前已经问过了）
         self._app_rel = None             # 查到的软件新版本（app_update.parse_release 的结果）
-        self.settings = Settings.load()
+        self.settings = getattr(QApplication.instance(), '_startup_settings', None) or Settings.load()
+        QApplication.instance()._startup_settings = None
+        self._log_buffer = deque(maxlen=3000)
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ui-io')
+        history_future = self._io.submit(History)
         ui.set_tips(self.settings.show_tips)
         self.bridge = Bridge()
         self.parser = core.Parser(lambda: self.settings, self.bridge.log.emit)
-        self.manager = core.DownloadManager(lambda: self.settings, self.bridge.task_updated.emit,
+        self.progress_gate = ProgressGate(self, self.bridge.task_updated.emit)
+        self.manager = core.DownloadManager(lambda: self.settings, self.progress_gate.post,
                                             self.bridge.log.emit)
         self.thumbs = ThumbLoader(lambda: self.settings.proxy, self)
         self.thumbs.loaded.connect(self._on_thumb_loaded)
@@ -730,17 +756,18 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.task_lines = {}        # task.id -> TaskView（解析结果卡片里）
         self.task_row = {}          # task.id -> 解析结果 token
         # 启动时剪贴板里已有的内容一律不理会，只提示之后新复制的链接
-        self._last_clip = QGuiApplication.clipboard().text()
+        self._last_clip = QGuiApplication.clipboard().text() if self.settings.auto_parse_clipboard else ''
+        self._renewing = False
+        self._renewed = {}
         self.setAcceptDrops(True)       # 把 .torrent 文件拖进窗口就打开
         self._clip_urls = []
         self._pending_cover_saves = {}   # url -> [(title, dir)]
         self.bili_account = None
         self._prev_status = {}           # task.id -> 上一次的状态（判断「刚完成」）
         self._batch_done = 0             # 本轮完成数，全部完成时提示
-        self._hist_limit = 150
+        self._hist_limit, self._hist_page = 24, 0
         self._hist_gen = 0               # 历史页 / 侧边栏的数据在后台查：只用最后一次查询的结果
         self._side_gen = 0
-        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ui-io')    # 查数据库、看文件在不在
         self._stale_views = set()        # 页面不可见时跳过刷新的任务：切回来时补一次
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
         self._greet_checked = 0.0
@@ -750,19 +777,27 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.search_panel = None
         self.hist_section = None         # 历史记录页只看某个分区（None = 全部）
         self.hist_kind = None            # 历史记录页只看视频 / 网盘（None = 两类都看）
-        self.hist_mode = 'parses'        # 历史记录页：parses 解析记录 / downloads 下载好的视频
+        self.hist_mode = 'parses'        # 历史记录页：parses 解析记录 / downloads 已下载素材
         self._nav_hist, self._nav_pos = [], -1     # 去过的页面（鼠标侧键后退 / 前进）
         self.sections = {}
-        try:
-            self.history = History()
-        except Exception as e:  # noqa: BLE001 - 历史库打不开时不影响下载
-            self.history = None
-            log.warning('打开下载历史失败: %s', e)
+        self.history = None
+
+        def attach_history(future):
+            try:
+                self.history = future.result()
+            except Exception as exc:
+                log.warning('打开下载历史失败: %s', exc)
+            self._restore_pan_batches()
+            self._refresh_sidebar()
+            if self.page == 'history':
+                self._refresh_history()
+            elif self.page == 'library':
+                self.pages['library'].refresh()
 
         self.bridge.parsed.connect(self._on_parsed)
         self.bridge.parse_failed.connect(self._on_parse_failed)
         self.bridge.expanded.connect(self._on_expanded)
-        self.bridge.task_updated.connect(self._on_task_updated)
+        self.bridge.task_updated.connect(self._on_task_updated, Qt.QueuedConnection)
         self.bridge.log.connect(self._append_log)
         self.bridge.collection_loaded.connect(self._on_collection_loaded)
         self.bridge.core_update.connect(self._on_core_update)
@@ -770,7 +805,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.bridge.core_latest.connect(self._on_core_latest)
         self.bridge.core_retry.connect(self._on_core_retry)
         self.bridge.parse_status.connect(self._on_parse_status)
-        self.bridge.ui_call.connect(lambda fn: fn())
+        self.bridge.ui_call.connect(lambda fn: fn(), Qt.QueuedConnection)
         runtime_update.log = self.bridge.log.emit
         self.bridge.app_update.connect(self._on_app_update)
 
@@ -801,6 +836,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.timer.timeout.connect(self._refresh_status)
         self.timer.start(600)
         QGuiApplication.instance().applicationStateChanged.connect(self._on_app_state)
+        QGuiApplication.clipboard().dataChanged.connect(self._clipboard_changed)
         self._really_quit = False
         self.hotkey = GlobalHotkey(QApplication.instance(), self)
         self.hotkey.activated.connect(self._hotkey_parse)
@@ -816,7 +852,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._bili_fails = 0                   # 连着几次没连上 B站
         self._bili_retry = QTimer(self, singleShot=True)       # 没连上 B站：过一会儿自动再查（15 秒起，越来越久，最长 10 分钟）
         self._bili_retry.timeout.connect(self._check_bili)
-        self._check_bili()
+        QTimer.singleShot(350, self, self._check_bili)
         self._bili_timer = QTimer(self)            # 软件一直开着时，每 4 小时检查一次是否需要续期
         self._bili_timer.setInterval(4 * 3600 * 1000)
         self._bili_timer.timeout.connect(lambda: bilibili.is_logged_in() and self._check_bili())
@@ -829,18 +865,27 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._tick_timer.setInterval(60 * 1000)
         self._tick_timer.timeout.connect(self._minute_tick)
         self._tick_timer.start()
+        from .quick_receive import Receiver
+        self._receiver = Receiver(self)
         self._setup_tray()
+        # The browser listener must also work when the shell has no notification area.
+        QTimer.singleShot(300, self._receiver, self._receiver.connect_host)
         self._tasks_save_timer = QTimer(self)
         self._tasks_save_timer.setSingleShot(True)
         self._tasks_save_timer.setInterval(1500)
         self._tasks_save_timer.timeout.connect(lambda: self._save_tasks(wait=False))
         QTimer.singleShot(0, self._restore_tasks)
-        QTimer.singleShot(700, self._resume_retry)
+        QTimer.singleShot(700, self, lambda: self._bg(self._resume_retry))
         QTimer.singleShot(1500, self._secure_cookies)
-        if not ffmpeg_dir():
-            QTimer.singleShot(300, lambda: ui.alert(
-                self, '没有找到 ffmpeg', '程序目录下的 ffmpeg 文件夹不见了：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
-                                       '重新安装软件可以恢复。'))
+        if history_future.done():
+            attach_history(history_future)
+        else:
+            history_future.add_done_callback(lambda f: self.bridge.ui_call.emit(lambda: attach_history(f)))
+        QTimer.singleShot(600, self, lambda: self._bg(ffmpeg_dir, self._checked_ffmpeg))
+
+    def _checked_ffmpeg(self, directory):
+        if not directory:
+            self.notify('未找到 FFmpeg，高清合并和剪辑不可用。请检查安装目录。', 'error')
 
     # ------------------------------------------------------------ 界面
     def _build_ui(self):
@@ -858,10 +903,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.stack = QStackedWidget()
         right.addWidget(self.stack, 1)
         root.addLayout(right, 1)
-        self.pages = {'parse': self._build_parse_page(), 'tasks': self._build_tasks_page(),
-                      'history': self._build_history_page(), 'log': self._build_log_page()}
-        for w in self.pages.values():
-            self.stack.addWidget(w)
+        self.pages = Pages(self)
+        self.pages['parse']
         self.setCentralWidget(central)
         self.side_grip = _SideGrip(self, central)      # 侧边栏和主页的分界线：拖动改侧边栏宽度
         self.toast = ui.Toast(central)
@@ -923,10 +966,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.nav_search.clicked.connect(self._open_search)
         self.nav_tasks = NavItem('下载', 'download')
         self.nav_tasks.clicked.connect(lambda: self._go('tasks'))
+        self.nav_library = NavItem('素材库', 'book')
+        self.nav_library.clicked.connect(lambda: self._go('library'))
         self.nav_hist = NavItem('历史记录', 'clock')
         self.nav_hist.clicked.connect(lambda: self._show_section(None))
-        self.navs = {'parse': self.nav_new, 'tasks': self.nav_tasks, 'history': self.nav_hist}
-        for n in (self.nav_new, self.nav_search, self.nav_tasks, self.nav_hist):
+        self.navs = {'parse': self.nav_new, 'tasks': self.nav_tasks, 'library': self.nav_library, 'history': self.nav_hist}
+        for n in (self.nav_new, self.nav_search, self.nav_tasks, self.nav_library, self.nav_hist):
             nl.addWidget(n)
         # 分区 + 最近下载（侧边栏收起时整块藏起来）
         self.side_lists = clear_widget()
@@ -938,7 +983,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         sl.setSpacing(1)
         extra = self.settings.extra
         self.sec_headers, self.sec_boxes = {}, {}
-        for kind, title, key in ((VIDEO, '视频分区', 'sections_open'), (PAN, '网盘分区', 'pan_sections_open')):
+        for kind, title, key in ((VIDEO, '素材分区', 'sections_open'), (PAN, '网盘分区', 'pan_sections_open')):
             head = ui.SideHeader(title, extra.get(key, True), '新建' + title)
             head.toggled_open.connect(lambda on, k=key: self._toggle_side(k, on))
             head.plus.clicked.connect(lambda _=False, k=kind: self._new_section(kind=k))
@@ -989,11 +1034,18 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             except Exception as e:  # noqa: BLE001
                 log.warning('%s失败: %s', what or '后台任务', e)
                 return
-            if done is not None:
-                self.bridge.ui_call.emit(lambda: done(res))
-        self._io.submit(run)
+            if done is not None and not getattr(self, '_shutting_down', False):
+                try:
+                    self.bridge.ui_call.emit(lambda: None if getattr(self, '_shutting_down', False) else done(res))
+                except RuntimeError:
+                    pass  # Qt has destroyed the window while the worker was completing.
+        if not getattr(self, '_shutting_down', False):
+            self._io.submit(run)
 
-    SIDE_W, SIDE_MIN, SIDE_MAX = 260, 200, 520
+    SIDE_W, SIDE_MIN, SIDE_MAX = 260, 224, 520
+
+    def _minimum_side(self):
+        return max(self.SIDE_MIN, ui.px_metrics(14, area='side').horizontalAdvance('微信公众号') + 144)
 
     def side_width(self):
         """展开时侧边栏的宽度：默认 260，拖分界线改（记在设置里）。调大侧边栏字号不再自动变宽"""
@@ -1001,10 +1053,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             w = int(self.settings.extra.get('sidebar_width') or self.SIDE_W)
         except (TypeError, ValueError):
             w = self.SIDE_W
-        return max(self.SIDE_MIN, min(self.SIDE_MAX, w))
+        return max(self._minimum_side(), min(self.SIDE_MAX, w))
 
     def set_side_width(self, w, save=False):
-        w = max(self.SIDE_MIN, min(self.SIDE_MAX, min(int(w), self.width() // 2)))
+        w = max(self._minimum_side(), min(self.SIDE_MAX, min(int(w), self.width() // 2)))
         self.settings.extra['sidebar_width'] = w
         if not self.settings.sidebar_collapsed:
             self.sidebar.setFixedWidth(w)
@@ -1038,6 +1090,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             n.setChecked(key == page)
         if page == 'history':
             self._refresh_history()
+        elif page == 'library':
+            self.pages['library'].refresh()
         self._flush_stale()
         self._place_toast()
         if not _nav:
@@ -1060,6 +1114,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def nav_step(self, step):
         """step = -1 后退，+1 前进。设置面板开着时，后退先把它关掉。"""
+        viewer = getattr(self, '_viewer', None)
+        if viewer and viewer.isVisible():
+            if step < 0:
+                viewer.leave()
+            return
         if step < 0 and self.settings_panel is not None and self.settings_panel.isVisible():
             self.settings_panel.close_panel()
             return
@@ -1183,7 +1242,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         return (h['title'], h['quality'], h['filepath'], h.get('section_id'))
 
     def _section_item(self, s):
-        unit = '个下载好的视频' if s['kind'] == VIDEO else '个网盘分享（点开后点一下就重新解析）'
+        unit = '个已下载素材' if s['kind'] == VIDEO else '个网盘分享（点开后点一下就重新解析）'
         n = NavItem(s['name'], s['icon'], height=34, font_px=14)
         n.setCheckable(False)
         n.set_trailing(str(s['count']) if s['count'] else '')
@@ -1215,27 +1274,27 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _section_more(self, s):
         more = NavItem(f'查看全部（{s["count"]}）' if s['count'] else
-                       ('还没有视频，右键视频可以移进来' if s['kind'] == VIDEO else '解析过的网盘分享会放进来'),
+                       ('还没有素材，右键素材可以移进来' if s['kind'] == VIDEO else '解析过的网盘分享会放进来'),
                        height=30, font_px=13)
         more.setCheckable(False)
         more.muted = True
         if not s['count']:
-            more.setToolTip('在历史记录、最近下载或解析结果里右键视频，选「移至分区」，就会放进这个分区'
+            more.setToolTip('在历史记录、最近下载或解析结果里右键素材，选「移至分区」，就会放进这个分区'
                             if s['kind'] == VIDEO else
                             '网盘分享解析后会自动放进对应网盘的分区；也可以在历史记录里右键一条记录，选「移至分区」')
         more.clicked.connect(lambda _=False, sid=s['id']: self._show_section(sid))
         return more
 
     def _recent_empty(self):
-        empty = label('下载好的视频会出现在这里', 'meta')
+        empty = label('已下载素材会出现在这里', 'meta')
         empty.setContentsMargins(10, 4, 0, 0)
         return empty
 
     def _recent_more(self):
-        more = NavItem('查看全部下载好的视频', height=30, font_px=13)
+        more = NavItem('查看全部已下载素材', height=30, font_px=13)
         more.setCheckable(False)
         more.muted = True
-        more.clicked.connect(self._show_downloads)
+        more.clicked.connect(lambda: self._go('library'))
         return more
 
     def _parse_side_row(self, rec, height=32):
@@ -1243,7 +1302,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         n = NavItem(rec['title'] or rec['url'], height=height, font_px=13)
         n.setCheckable(False)
         n.setToolTip(f'{rec["title"]}\n{rec["url"]}\n{rec["info"] or ""} · {fmt_ago(rec["ts"])}\n点击重新解析')
-        n.clicked.connect(lambda _=False, r=rec: self._reparse_record(r))
+        n.clicked.connect(lambda _=False, r=rec: self._view_or_reparse(r))
         n.setContextMenuPolicy(Qt.CustomContextMenu)
         n.customContextMenuRequested.connect(lambda pos, r=rec, w=n: self._parse_menu(r, w.mapToGlobal(pos)))
         return n
@@ -1252,26 +1311,55 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.expanded_sections ^= {sid}
         self._refresh_sidebar()
 
+    def _view_or_reparse(self, rec):
+        if rec.get('kind') != VIDEO or not self.history or not rec.get('pkey'):
+            self._reparse_record(rec)
+            return
+        def find():
+            matches = self.history.recent(vkey=rec['pkey'])
+            return next((r for r in matches if r['filepath'] and os.path.exists(r['filepath'])), None)
+        self._bg(find, lambda match: self._open_recent(match) if match else self._reparse_record(rec), '查找本地记录')
+
     def _open_recent(self, h):
-        if h['filepath'] and os.path.exists(h['filepath']):
-            os.startfile(h['filepath'])
-        else:
-            self.notify('文件已被移动或删除，可以右键「重新解析」再下载一次', 'error')
+        if not h or not h.get('filepath'):
+            self.notify('没有可用的本地文件', 'error')
+            return
+        previous = getattr(self, '_viewer', None)
+        if previous and shiboken6.isValid(previous) and previous.isVisible():
+            previous.raise_()
+            return
+        from .viewer import Viewer
+        self._viewer = Viewer(self, h)
+        self._viewer.open()
+
+    def _open_downloaded(self, token, preview=False):
+        row = self.rows.get(token)
+        if row and row.video:
+            match = next((record for record in row.hist if record['exists']), None)
+            if match:
+                self._view_video(row.video, match['filepath'])
+            elif preview:
+                self._preview_cover(token)
+
+    def _view_video(self, video, path):
+        self._open_recent(dict(filepath=path, title=video.title, platform=video.platform,
+                               uploader=video.uploader, caption=video.info.get('description')))
 
     def _item_menu(self, h, pos, after=None):
         """一条下载记录的菜单（侧边栏、历史记录、搜索里通用）：打开、重命名、移至分区……"""
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
-        exists = bool(h['filepath']) and os.path.exists(h['filepath'])
-        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
+        exists = bool(h['filepath']) and h.get('exists', True)
+        a = m.addAction(ic('play_circle'), '在应用内查看', lambda: self._open_recent(h))
         a.setEnabled(exists)
-        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
+        a = m.addAction(ic('folder'), '打开所在文件夹',
+                        lambda: self._bg(lambda: reveal_in_explorer(h['filepath'])))
         a.setEnabled(exists)
         m.addSeparator()
         m.addAction(ic('edit'), '重命名…', lambda: self._rename_record(h))
         sub = m.addMenu(ic('folder_move'), '移至分区')
         kind = h.get('kind') or VIDEO
-        for s in (self.history.sections(kind) if self.history else []):
+        for s in (sec for sec in self.sections.values() if sec['kind'] == kind):
             here = h.get('section_id') == s['id']
             a = sub.addAction(ic(s['icon']), s['name'] + ('（当前）' if here else ''),
                               lambda sid=s['id']: self._move_record(h, sid))
@@ -1304,7 +1392,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m.addAction(ic('edit'), '重命名…', lambda: self._rename_parse(rec))
         if rec['kind'] == PAN:
             sub = m.addMenu(ic('folder_move'), '移至分区')
-            for s in (self.history.sections(PAN) if self.history else []):
+            for s in (sec for sec in self.sections.values() if sec['kind'] == PAN):
                 here = rec.get('section_id') == s['id']
                 a = sub.addAction(ic(s['icon']), s['name'] + ('（当前）' if here else ''),
                                   lambda sid=s['id']: self._move_parse(rec, sid))
@@ -1329,42 +1417,40 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         dlg = TextDialog(self, '重命名', rec['title'] or '', placeholder=rec.get('orig_title') or '',
                          hint=f'只改软件里显示的名字。留空 = 恢复成{what}原来的标题。')
         if dlg.exec():
-            self.history.rename_parse(rec['id'], dlg.value)
-            self._after_history_change()
+            self._history_write('rename_parse', rec['id'], dlg.value)
             self.notify('已重命名' if dlg.value else '已恢复原标题', 'ok')
 
     def _move_parse(self, rec, sid):
-        self.history.move_parses([rec['id']], sid)
-        self._after_history_change()
+        self._history_write('move_parses', [rec['id']], sid)
         name = self.sections.get(sid, {}).get('name') if sid else None
         self.notify(f'已移至「{name}」' if name else '已移出分区', 'ok')
 
     def _delete_parse(self, rec):
-        self.history.delete_parse(rec['id'])
-        self._after_history_change()
+        self._history_write('delete_parse', rec['id'])
 
     def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
         """解析成功后记一条解析记录（历史记录页；网盘分享还会放进网盘分区）。"""
         if not self.history or not pkey:
             return
-        try:
-            self.history.add_parse(kind, pkey, title, platform, uploader, url, info, count, size)
-        except Exception as e:  # noqa: BLE001
-            log.warning('写入解析记录失败: %s', e)
-            return
-        self._parse_timer.start()
+        self._bg(lambda: self.history.add_parse(kind, pkey, title, platform, uploader, url, info, count, size),
+                 lambda _: self._parse_timer.start(), '写入解析记录')
+
+    def _history_write(self, operation, *args):
+        if self.history:
+            self._bg(lambda: getattr(self.history, operation)(*args), self._history_written, '写入历史')
+
+    def _history_written(self, _result):
+        self._after_history_change()
 
     def _rename_record(self, h):
         dlg = TextDialog(self, '重命名', h['title'] or '', placeholder=h.get('orig_title') or '',
                          hint='只改软件里显示的名字，不会改动电脑上的视频文件。留空 = 恢复成视频原标题。')
         if dlg.exec():
-            self.history.rename(h['id'], dlg.value)
-            self._after_history_change()
+            self._history_write('rename', h['id'], dlg.value)
             self.notify('已重命名' if dlg.value else '已恢复原标题', 'ok')
 
     def _move_record(self, h, sid):
-        self.history.move([h['id']], sid)
-        self._after_history_change()
+        self._history_write('move', [h['id']], sid)
         name = self.sections.get(sid, {}).get('name') if sid else None
         self.notify(f'已移至「{name}」' if name else '已移出分区', 'ok')
 
@@ -1374,21 +1460,23 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         dlg = FolderDialog(self, f'新建{what}分区', hidden=hidden, on_restore=self._unhide_section)
         if not dlg.exec():
             return
-        sid = self.history.create_section(dlg.name, dlg.icon, kind)
-        self.sections[sid] = {'id': sid, 'name': dlg.name, 'icon': dlg.icon, 'platform': None, 'builtin': 0,
-                              'count': 0, 'kind': kind}      # 侧边栏是后台刷新的：先记上，马上就能用
-        if move:
-            self.history.move([move['id']], sid)
-        if move_parse:
-            self.history.move_parses([move_parse['id']], sid)
-            move = move_parse
-        self.expanded_sections.add(sid)
-        head = self.sec_headers[kind]
-        if not head.open:
-            head.open = True
-            self.settings.extra['sections_open' if kind == VIDEO else 'pan_sections_open'] = True
-        self._after_history_change()
-        self.notify(f'已新建{what}分区「{dlg.name}」' + ('，已移进去' if move else '，右键记录可以「移至分区」'), 'ok')
+        name, icon = dlg.name, dlg.icon
+        def create():
+            sid = self.history.create_section(name, icon, kind)
+            if move:
+                self.history.move([move['id']], sid)
+            if move_parse:
+                self.history.move_parses([move_parse['id']], sid)
+            return sid
+        def created(sid):
+            self.expanded_sections.add(sid)
+            head = self.sec_headers[kind]
+            if not head.open:
+                head.open = True
+                self.settings.extra['sections_open' if kind == VIDEO else 'pan_sections_open'] = True
+            self._after_history_change()
+            self.notify(f'已新建{what}分区「{name}」' + ('，已移进去' if move or move_parse else ''), 'ok')
+        self._bg(create, created, '新建分区')
 
     def _section_menu(self, s, pos):
         m = ui.popup_menu(self)
@@ -1398,7 +1486,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if s['builtin']:
             m.addAction(ic('edit'), '重命名分区…', lambda: self._edit_section(s))
             m.addAction(ic('eye_off'), '从侧边栏移除', lambda: self._hide_section(s))
-            hint = m.addAction(f'{s["name"]} 的视频下载后会自动放进来' if s['kind'] == VIDEO
+            hint = m.addAction(f'{s["name"]} 的素材下载后会自动放进来' if s['kind'] == VIDEO
                                else f'解析过的{s["name"]}分享会自动放进来')
             hint.setEnabled(False)
         else:
@@ -1408,16 +1496,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _hide_section(self, s):
         """内置分区不能删（同平台的下载会自动放进去），但可以不在侧边栏显示"""
-        self.history.set_section_hidden(s['id'], True)
-        self._after_history_change()
-        title = '视频分区' if s['kind'] == VIDEO else '网盘分区'
+        self._history_write('set_section_hidden', s['id'], True)
+        title = '素材分区' if s['kind'] == VIDEO else '网盘分区'
         self.notify(f'已从侧边栏移除「{s["name"]}」，里面的记录还在。想找回：点「{title}」右边的 +，再点「已移除」')
 
     def _side_header_menu(self, kind, pos):
-        """「视频分区 / 网盘分区」标题的右键菜单：新建分区、找回移除的分区"""
+        """「素材分区 / 网盘分区」标题的右键菜单：新建分区、找回移除的分区"""
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
-        title = '视频分区' if kind == VIDEO else '网盘分区'
+        title = '素材分区' if kind == VIDEO else '网盘分区'
         m.addAction(ic('folder_plus'), f'新建{title}…', lambda: self._new_section(kind=kind))
         hidden = [s for s in self.sections.values() if s['kind'] == kind and s.get('hidden')]
         if hidden:
@@ -1429,21 +1516,19 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m.exec(pos)
 
     def _unhide_section(self, s):
-        self.history.set_section_hidden(s['id'], False)
-        self._after_history_change()
+        self._history_write('set_section_hidden', s['id'], False)
         self.notify(f'「{s["name"]}」已放回侧边栏')
 
     def _edit_section(self, s):
         dlg = FolderDialog(self, '编辑分区', s['name'], s['icon'], icon_editable=not s['builtin'])
         if dlg.exec():
-            self.history.update_section(s['id'], dlg.name, None if s['builtin'] else dlg.icon)
-            self._after_history_change()
+            self._history_write('update_section', s['id'], dlg.name, None if s['builtin'] else dlg.icon)
 
     def _delete_section(self, s):
         if not ui.confirm(self, f'删除分区「{s["name"]}」？', '里面的记录和文件不会被删除，会回到所属平台的分区。',
                           ok='删除分区', danger=True):
             return
-        self.history.delete_section(s['id'])
+        self._history_write('delete_section', s['id'])
         if self.hist_section == s['id']:
             self.hist_section = None
         self._after_history_change()
@@ -1451,7 +1536,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _show_section(self, sid):
         """「查看全部」：打开历史记录页，只看这个分区（sid 为 None = 全部解析记录）。
-        视频分区里是下载好的视频，网盘分区里是网盘分享的解析记录。"""
+        素材分区里是已下载素材，网盘分区里是网盘分享的解析记录。"""
         kind = self.sections.get(sid, {}).get('kind') if sid else None
         self.hist_section = sid
         self.hist_mode = 'downloads' if kind == VIDEO else 'parses'
@@ -1459,12 +1544,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._go('history')
 
     def _show_downloads(self):
-        """「查看全部下载好的视频」"""
+        """「查看全部已下载素材」"""
         self.hist_mode, self.hist_section, self.hist_kind = 'downloads', None, None
         self._go('history')
 
     def _open_search(self):
         if self.search_panel is None:
+            from .search_panel import SearchPanel
             self.search_panel = SearchPanel(self.central, self)
         self.search_panel.open_search()
 
@@ -1501,6 +1587,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         a = m.addAction(icons.icon('settings', c('text2')), '设置', self._open_settings)
         a.setShortcut(QKeySequence('Ctrl+,'))
         a.setShortcutVisibleInContextMenu(True)
+        m.addAction(icons.icon('link', c('text2')), '浏览器扩展', self._receiver.manage)
         if logged:
             m.addAction(icons.icon('star', c('text2')), '我的 B站 收藏夹…', self._bili_favorites)
             m.addAction(icons.icon('tv', c('text2')), '重新扫码登录 B站', lambda: self._bili_login(True))
@@ -1658,7 +1745,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         bv.setSpacing(4)
         self.clip_bar = self._build_clip_bar()
         bv.addWidget(self.clip_bar)
-        self.composer = Composer('粘贴视频、网盘、磁力或 Telegram 链接…')
+        self.composer = Composer('粘贴视频、图文、公众号文章、网盘或磁力链接…')
         self.composer.submitted.connect(self._parse_input)
         self.composer.plus.setToolTip('粘贴、从文件导入链接…')
         self.composer.plus.clicked.connect(self._plus_menu)
@@ -1928,6 +2015,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.log_view.setObjectName('log')
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(3000)
+        if self._log_buffer:
+            self.log_view.setPlainText('\n'.join(self._log_buffer))
+            self._log_buffer.clear()
         head = self._page_header('日志', [
             button('复制全部', lambda: (QGuiApplication.clipboard().setText(self.log_view.toPlainText()),
                                         self.notify('日志已复制', 'ok')), icon='copy'),
@@ -1975,8 +2065,6 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             ui.style_window(self, 'bg')
             self.frameless.apply()
             self.composer.edit.setFocus()
-            # 窗口出来后再在后台加载解析内核，第一次解析时就已经准备好了
-            QTimer.singleShot(30, lambda: threading.Thread(target=core.preload, daemon=True).start())
 
     def nativeEvent(self, event_type, message):
         r = self.frameless.native_event(event_type, message) if getattr(self, 'frameless', None) else None
@@ -1996,7 +2084,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _on_theme_changed(self):
         ui.style_window(self, 'bg')
         _refresh_btn_icons()
-        self._search_action.setIcon(icons.icon('search', c('text3'), 18))
+        if 'history' in self.pages:
+            self._search_action.setIcon(icons.icon('search', c('text3'), 18))
         self.clip_icon.setPixmap(icons.pixmap('clipboard', c('text3'), 16))
         for tv in list(self.task_views.values()) + list(self.task_lines.values()):
             if shiboken6.isValid(tv):
@@ -2143,6 +2232,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._next_token += 1
         row = ResultRow(token, url)
         row.card = ResultCard()
+        row.card.activated.connect(lambda: self._open_downloaded(token))
         row.card.setContextMenuPolicy(Qt.CustomContextMenu)
         row.card.customContextMenuRequested.connect(
             lambda pos, t=token: self._result_menu(t, self.rows[t].card.mapToGlobal(pos)) if t in self.rows else None)
@@ -2176,11 +2266,17 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if self._render_queue:
             self._render_timer.start(0)
 
-    def _start_parse(self, token):
+    def _start_parse(self, token, browser=False):
         row = self.rows[token]
         row.state, row.error, row.status_text, row.outdated, row.login = 'parsing', '', '', False, False
         self._render_result(row)
         self._update_res_label()
+        if browser:
+            self.parser.submit_article(
+                row.url,
+                lambda url, video: self.bridge.parsed.emit(token, video),
+                lambda url, msg, raw: self.bridge.parse_failed.emit(token, msg, raw))
+            return
         self.parser.submit(
             row.url,
             lambda url, video, t=token: self.bridge.parsed.emit(t, video),
@@ -2208,6 +2304,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             token = self._new_row(row.url, after_token=token)
             row = self.rows[token]
         row.state, row.video = 'ok', video
+        for message in video.info.get('material_warnings') or ():
+            self._append_log('warning', str(message))
         self._render_result(row)
         self._update_res_label()
         self._bili_recheck_soon()           # 能解析说明网络通了：左下角还显示「连不上 B站」的话马上重查
@@ -2215,7 +2313,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._record_parse(VIDEO, video_key(video.info), video.title, video.platform, video.uploader,
                            video.info.get('webpage_url') or row.url,
                            core.gallery_summary(video.info) if core.is_gallery(video.info) else
-                           ' · '.join(x for x in (fmt_duration(video.duration), f'最高 {best}' if best else '') if x))
+                           ' · '.join(x for x in (fmt_duration(video.duration), (best if best == '原画质' else f'最高 {best}') if best else '') if x))
         if row.cover_url:
             self.thumbs.request(row.cover_url, video.info.get('webpage_url') or row.url)
         if row.auto_download:
@@ -2239,6 +2337,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._render_result(row)
         self._update_res_label()
         self._append_log('error', f'解析失败 {row.url}\n    {raw}')
+        if msg.startswith(core.LOGIN_EXPIRED):
+            self._schedule_renewal(row.url)
         if row.outdated and not self._core_new and not self._core_checked_on_failure:
             # 报错像是解析内核过期了：马上查一次有没有新内核（每次启动最多一次）
             self._core_checked_on_failure = True
@@ -2277,6 +2377,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if col.get('sources'):          # B站 主页 / 我的收藏夹：选集窗口里可以换列表
             from . import bili_lists
             loader = lambda c, key: bili_lists.switch(c, key, self.settings.proxy)   # noqa: E731
+        from .episode_dialog import EpisodeDialog
         dlg = EpisodeDialog(col, {r.url for r in self.rows.values()}, self, loader=loader)
         if not dlg.exec() or not dlg.selected:
             return
@@ -2325,7 +2426,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(16)
         cover = CoverView(176, 99, radius=10)
-        cover.clicked.connect(lambda: self._preview_cover(token))
+        cover.clicked.connect(lambda: self._open_downloaded(token, preview=True))
         row.cover, row.combo, row.badge, row.dl_btn, row.spark = cover, None, None, None, None
         row.status_label = None
         h.addWidget(cover, 0, Qt.AlignTop)
@@ -2391,14 +2492,23 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 cb.clicked.connect(lambda: self._open_collection(token))
                 line.addWidget(cb)
             gallery = core.is_gallery(v.info)
-            if gallery:
-                t = label('图文', 'tagInfo')
+            if v.info.get('material_article'):
+                t = label('离线归档', 'tagInfo')
+                t.setToolTip('保存 HTML、Markdown、资源文件及下载清单')
+                line.addWidget(t)
+            elif gallery:
+                t = label('AI 生图' if v.platform == '豆包' else '图文', 'tagInfo')
                 t.setToolTip('图片帖：下载时所有图片存进一个以标题命名的文件夹' +
                              ('（实况图的视频和图片同名，放在一起）' if '实况' in core.gallery_summary(v.info) else ''))
                 line.addWidget(t)
+            warnings = v.info.get('material_warnings')
+            if warnings:
+                warning = label('查看提示', 'tagAccent')
+                warning.setToolTip('\n'.join(map(str, warnings)))
+                line.addWidget(warning)
             best = next((o.tag for o in v.options if o.kind == 'video'), '')
             meta_txt = ' · '.join(x for x in (v.uploader, core.gallery_summary(v.info) if gallery else
-                                              fmt_duration(v.duration), f'最高 {best}' if best else '') if x)
+                                              fmt_duration(v.duration), (best if best == '原画质' else f'最高 {best}') if best else '') if x)
             line.addWidget(ElidedLabel(meta_txt, 'meta'), 1)
             col.addLayout(line)
             col.addStretch(1)
@@ -2416,7 +2526,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 combo.addItem(icons.icon('lock', c('text3'), 16), f'{v.locked}（{need}）')
                 combo.model().item(combo.count() - 1).setEnabled(False)
                 combo.setToolTip(f'未解锁的清晰度：{v.locked}')
-            combo.setMinimumWidth(200)
+            # 最小窗口下仍完整展示文章格式和下拉箭头。
+            combo.setMinimumWidth(264 if v.info.get('material_article') else 200)
             combo.setMaximumWidth(380)
             combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             row.combo = combo
@@ -2435,7 +2546,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             for icon, tip, slot in (('scissors', '只下载其中一段（输入起止时间）', lambda: self._download_section(token)),
                                     ('image', '保存封面到下载目录', lambda: self._save_cover(token)),
                                     ('more', '更多', None)):
-                if gallery and icon != 'more':
+                if (gallery and icon != 'more') or (icon == 'scissors' and not can_clip(v)):
                     continue            # 图文没有「片段」；封面就是第一张图，下载时一起存
                 b = IconButton(icon, tip, size=34, icon_size=18)
                 if slot:
@@ -2518,7 +2629,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     act.addWidget(button('从网页里找视频', lambda: self.sniff_start(row.url), '',
                                          '读这个网页的源码、必要时在后台打开网页播放一下，把里面的视频地址找出来（不会弹出窗口）',
                                          'globe'))
-                if row.login:
+                if row.error.startswith('微信') and '验证' in row.error:
+                    act.addWidget(button('打开浏览器验证', lambda: self._start_parse(token, browser=True),
+                                         'primary', '完成验证后将自动读取这篇文章', 'globe'))
+                elif row.login:
                     bili = 'bilibili.com' in row.url or 'b23.tv' in row.url
                     again = row.error.startswith(core.LOGIN_EXPIRED)
                     act.addWidget(button('扫码登录 B站' if bili else '重新登录' if again else '去登录',
@@ -2537,6 +2651,27 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 task = next((x for x in self.manager.tasks if x.id == tid), None)
                 if task:
                     self._add_task_line(task, row)
+
+    def _schedule_renewal(self, url):
+        """只唤醒已登录且明确过期的站点，批量失败和登录后的失败不会反复弹窗。"""
+        from . import login_ui, site_login
+        site = site_login.for_url(url)
+        if not site or not core.site_logged_in(url) or self._renewing:
+            return
+        now = time.monotonic()
+        if now - self._renewed.get(site.key, -1e9) < 300:
+            return
+        self._renewing = True
+        self._renewed[site.key] = now
+
+        def renew():
+            try:
+                if login_ui.login(self, site):
+                    self._after_site_login(site)
+            finally:
+                self._renewing = False
+
+        QTimer.singleShot(0, self, renew)
 
     def _login_for_row(self, token):
         """失败卡片上的「去登录」：在内置浏览器里登录这个链接所在的网站，登录好以后重新解析。"""
@@ -2564,6 +2699,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 if s is not None and s.key == site.key:
                     self._start_parse(token)
                     n += 1
+        for task in list(self.manager.tasks):
+            if task.status == core.FAILED and core.needs_login(task.error_raw):
+                target = site_login.for_url(task.video.url)
+                if target and target.key == site.key:
+                    self.manager.resume(task)
         if self.settings_panel is not None:
             self.settings_panel.refresh_sites()
         if n:
@@ -2604,7 +2744,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         busy = sum(1 for r in self.rows.values() if r.state == 'parsing')
         busy += sum(1 for card in self.pan_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
         busy += sum(1 for card in self.tg_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
-        bits = [f'{ok} / {total} 个视频' if total else '', f'{lists} 个列表' if lists else '',
+        unit = '项素材' if any(r.video and r.video.info.get('material_source') for r in self.rows.values()) else '个视频'
+        bits = [f'{ok} / {total} {unit}' if total else '', f'{lists} 个列表' if lists else '',
                 f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '',
                 f'{len(self.tg_cards)} 个 Telegram 频道' if self.tg_cards else '']
         if self.sniff_card is not None:
@@ -2635,19 +2776,28 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         row = self.rows.get(token)
         if not row or not row.video:
             return
-        data = self.thumbs.raw_data(row.cover_url)
-        if not data:
-            return
-        dlg = CoverDialog(data, row.video.title, self.settings.download_dir, self)
-        if dlg.exec() and dlg.saved_path:
-            self._cover_saved(dlg.saved_path)
+        from PySide6.QtGui import QImage
+        url, video = row.cover_url, row.video
+        def read():
+            data = self.thumbs.raw_data(url)
+            return (data, QImage.fromData(data)) if data else None
+        def preview(value):
+            if self.rows.get(token) is not row or row.video is not video:
+                return
+            if not value or value[1].isNull():
+                self.notify('封面尚未就绪，请稍后再试', 'error')
+                return
+            dlg = CoverDialog(value[0], video.title, self.settings.download_dir, self, decoded=value[1])
+            if dlg.exec() and dlg.saved_path:
+                self._cover_saved(dlg.saved_path)
+        self._bg(read, preview, '读取封面')
 
     def _save_cover(self, token):
         row = self.rows.get(token)
         if not row or not row.cover_url:
             return
         url = row.cover_url
-        if self.thumbs.has_raw(url):
+        if self.thumbs.get(url):
             self._write_cover(url, row.video.title, self.settings.download_dir)
         elif url in self.thumbs.failed:
             self.notify('封面加载失败，无法保存', 'error')
@@ -2657,14 +2807,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.notify('正在获取封面…')
 
     def _write_cover(self, url, title, out_dir):
-        data = self.thumbs.raw_data(url)
-        if not data:
-            self.notify('封面加载失败，无法保存', 'error')
-            return
-        try:
-            self._cover_saved(save_cover_bytes(data, out_dir, title))
-        except OSError as e:
-            self.notify(f'保存封面失败：{e}', 'error')
+        def write():
+            data = self.thumbs.raw_data(url)
+            try:
+                return save_cover_bytes(data, out_dir, title) if data else None
+            except OSError:
+                return None
+        self._bg(write, lambda path: self._cover_saved(path) if path else self.notify('无法保存封面', 'error'))
 
     def _cover_saved(self, path):
         self.notify(f'封面已保存：{os.path.basename(path)}', 'ok')
@@ -2705,7 +2854,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 self._apply_preset(row)
 
     # ------------------------------------------------------------ 下载
-    def _download_row(self, token, quiet=False):
+    def _download_row(self, token, quiet=False, checked=False):
         row = self.rows.get(token)
         if not row or row.state != 'ok' or row.combo is None:
             return False
@@ -2718,11 +2867,23 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if video_key(t.video.info) == key and t.option.format == option.format and not t.section and t.status in (
                     core.QUEUED, core.RUNNING, core.MERGING, core.PAUSED):
                 if not quiet:
-                    self.notify('这个视频的该清晰度已经在下载列表里了')
+                    self.notify('这项素材已经在下载列表里了')
                 return False
+        if not quiet and not checked and self.history:
+            if getattr(row, 'checking', False):
+                return False
+            row.checking = True
+            video = row.video
+            def ready(records):
+                row.checking = False
+                if self.rows.get(token) is row and row.video is video:
+                    self._show_badge(token, records)
+                    self._download_row(token, checked=True)
+            self._bg(lambda: self._history_of(video), ready, '检查重复下载')
+            return True
         overwrite = False
         # 「全部下载」时用后台查好的记录（几百张卡片逐个查数据库、看文件在不在会卡住界面）；单独点「下载」时现查
-        hist = row.hist if quiet else self._history_of(row.video)
+        hist = row.hist
         done_before = [h for h in hist if h['quality'] == option.tag and h['exists']]
         if done_before:
             if quiet:
@@ -2732,7 +2893,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                             f'{when} 下载的：{os.path.basename(done_before[0]["filepath"])}',
                             (('取消', None, ''), ('重新下载', 'again', ''), ('打开已有文件', 'open', 'primary')), width=520)
             if choice == 'open':
-                os.startfile(done_before[0]['filepath'])
+                self._view_video(row.video, done_before[0]['filepath'])
                 return False
             if choice != 'again':
                 return False
@@ -2752,6 +2913,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         row = self.rows.get(token)
         if not row or row.state != 'ok':
             return
+        if not can_clip(row.video):
+            return
+        from .section_dialog import SectionDialog
         dlg = SectionDialog(row.video, self)
         if row.combo is not None and row.combo.currentData() is not None:
             dlg.set_quality(row.combo.currentIndex())
@@ -2819,6 +2983,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if task.id not in self.task_views:
             if task not in self.manager.tasks:
                 return
+            self.pages['tasks']
             view = TaskView(self, task, compact=False)
             self.task_list.insertWidget(0, view)          # 新任务放最上面
             self.task_views[task.id] = view
@@ -2879,7 +3044,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             log.warning('保存未完成任务失败: %s', e)
 
     def _restore_tasks(self):
-        tasks = task_store.load()
+        self._bg(task_store.load, self._apply_restore, '恢复未完成任务')
+
+    def _apply_restore(self, tasks):
         for t in tasks:
             self.manager.restore(t)
         if tasks:
@@ -2902,12 +3069,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
 
     def _open_file(self, task):
-        # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
-        path = task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath
-        if path and os.path.exists(path):
-            os.startfile(path)
+        # 慢盘路径的检查交给工作线程，仍优先播放弹幕版。
+        burned, original, video = task.burned_path, task.filepath, task.video
+        if burned:
+            self._bg(lambda: burned if os.path.exists(burned) else original,
+                     lambda path: self._view_video(video, path), '读取弹幕视频')
         else:
-            self.notify('文件不存在（可能已被移动或删除）', 'error')
+            self._view_video(video, original)
 
     def _pause_all(self):
         n = 0
@@ -2968,7 +3136,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             badge.hide()
             return
         qualities = '、'.join(dict.fromkeys(h['quality'].replace('] [', ' · ') for h in recs))
-        badge.setText(f'已下载 {qualities}')
+        badge.setCursor(Qt.PointingHandCursor)
+        badge.setText(f'已下载 {qualities}  ·  查看')
         badge.setToolTip('\n'.join(
             f'{datetime.datetime.fromtimestamp(h["ts"]).strftime("%Y-%m-%d %H:%M")}  {h["filepath"]}' for h in recs))
         badge.show()
@@ -2977,6 +3146,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._tasks_save_timer.start()
         s = task.status
         if s in (core.DONE, core.EXISTS) and prev not in (core.DONE, core.EXISTS):
+            if getattr(task, 'material_warnings', None):
+                self.notify(f'已保存，另有 {len(task.material_warnings)} 条提示，详见日志', 'info')
             if self.history and task.filepath:
                 # 写历史（要读文件大小、写数据库）放到后台，写完再更新「已下载」标记、侧边栏和历史页
                 self._bg(lambda: self.history.add(task), lambda _r: self._download_recorded(task), '写入下载历史')
@@ -2987,12 +3158,16 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 if self.settings.notify_done and not self.isActiveWindow():
                     self._tray_message('下载完成', task.video.title)
         elif s == core.FAILED and prev != core.FAILED:
+            if core.needs_login(task.error_raw):
+                self._schedule_renewal(task.video.url)
             if self.settings.notify_done and not self.isActiveWindow():
                 self._tray_message('下载失败', f'{task.video.title}\n{task.error}', QSystemTrayIcon.Warning)
         if s in (core.DONE, core.EXISTS, core.FAILED, core.CANCELED, core.PAUSED):
             self._check_all_done()
 
     def _download_recorded(self, task):
+        if self.page == 'library':
+            self.pages['library'].refresh()
         key = video_key(task.video.info)
         for r in self.rows.values():
             if r.video and video_key(r.video.info) == key:
@@ -3022,12 +3197,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self._open_dir()
 
     def _refresh_history(self, reset=False):
-        """历史记录页：解析记录（全部 / 视频 / 网盘 / 某个网盘分区），或者下载好的视频（全部 / 某个视频分区）。
+        """历史记录页：解析记录（全部 / 视频 / 网盘 / 某个网盘分区），或者已下载素材（全部 / 某个素材分区）。
         数据库和「文件还在不在」在后台线程里查，查完再画出来。"""
         if self.page == 'history':
             self._nav_push()             # 在历史记录页里换了分区 / 类别：也能后退回去
         if reset:
-            self._hist_limit = 150
+            self._hist_page = 0
         if not self.history:
             self.hist_count.setText('历史记录不可用')
             return
@@ -3036,19 +3211,24 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         search = self.hist_search.text().strip()
         section, mode, kind_sel, limit = self.hist_section, self.hist_mode, self.hist_kind, self._hist_limit
         h = self.history
+        query = (section, mode, kind_sel, search)
+        if query != getattr(self, '_hist_query', None):
+            self._hist_page = 0
+        self._hist_query = query
+        offset = self._hist_page * limit
 
         def work():
             secs = {s['id']: s for s in h.sections()}
             sec_id = section if section in secs else None
             sec = secs.get(sec_id)
             if mode == 'downloads':
-                recs = h.recent(search, limit=limit + 1, section=sec_id, kind=VIDEO)
+                recs = h.recent(search, limit=limit + 1, section=sec_id, kind=VIDEO, offset=offset)
                 total = h.count(sec_id, VIDEO)
                 for r in recs[:limit]:
                     r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
             else:
                 kind = None if sec else kind_sel
-                recs = h.parses(search, limit=limit + 1, kind=kind, section=sec_id)
+                recs = h.parses(search, limit=limit + 1, kind=kind, section=sec_id, offset=offset)
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
@@ -3060,6 +3240,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._bg(work, done, '读取历史记录')
 
     def _apply_history(self, m):
+        if not m['recs'] and self._hist_page:
+            self._hist_page -= 1
+            self._refresh_history()
+            return
         lay = self.hist_list
         while lay.count() > 1:
             w = lay.takeAt(0).widget()
@@ -3076,7 +3260,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         downloads = self.hist_mode == 'downloads'
         recs, total = m['recs'], m['total']
         if downloads:
-            head = f'「{sec["name"]}」分区 {total} 个下载好的视频' if sec else f'下载好的视频 {total} 个'
+            head = f'「{sec["name"]}」分区 {total} 个已下载素材' if sec else f'已下载素材 {total} 个'
         else:
             kind = None if sec else self.hist_kind
             what = {VIDEO: '视频', PAN: '网盘分享'}.get(kind, '')
@@ -3084,7 +3268,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     f'共 {total} 条{what}解析记录，点一下重新解析')
         more = len(recs) > limit
         recs = recs[:limit]
-        self.hist_count.setText(head + (f'；找到 {len(recs)}{"+" if more else ""} 条' if search else ''))
+        self.hist_count.setText(head + (f' · 本页 {len(recs)} 条' if search else ''))
         self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
         i = 0
         for h in recs:
@@ -3093,22 +3277,29 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 i += 1
             lay.insertWidget(i, HistoryRow(self, h) if downloads else ParseRow(self, h))
             i += 1
-        if more:
-            b = button('显示更多', self._more_history, 'ghost')
-            lay.insertWidget(i, b, 0, Qt.AlignHCenter)
-            i += 1
+        if more or self._hist_page:
+            pager = QWidget()
+            nav = QHBoxLayout(pager)
+            back = button('上一页', lambda: self._more_history(-1), 'ghost', icon='chevron_left')
+            back.setEnabled(self._hist_page > 0)
+            forward = button('下一页', lambda: self._more_history(1), 'ghost', icon='chevron_right')
+            forward.setEnabled(more)
+            nav.addWidget(back)
+            nav.addWidget(label(f'第 {self._hist_page + 1} 页', 'meta'))
+            nav.addWidget(forward)
+            lay.insertWidget(i, pager, 0, Qt.AlignHCenter)
         if not recs:
             if search:
                 t, sub = '没有找到记录', '换个关键词试试'
             elif downloads:
-                t, sub = '还没有下载好的视频', '视频下载完成后会记录在这里，方便再次打开'
+                t, sub = '还没有已下载素材', '下载完成后会记录在这里，方便再次打开'
             else:
                 t, sub = '还没有解析记录', '解析过的视频和网盘分享会记录在这里，点一下就能重新解析'
             lay.insertWidget(0, self._empty_state(t, sub))
 
     def _build_hist_filters(self, counts):
-        """历史记录页顶部的筛选：全部 / 视频 / 网盘 是解析记录，「已下载的视频」是下载好的视频；
-        选了网盘或已下载的视频后，再列出对应的分区。counts：各类记录的条数（后台查好的）。"""
+        """历史记录页顶部的筛选：全部 / 视频 / 网盘 是解析记录，「已下载素材」是已下载素材；
+        选了网盘或已下载素材后，再列出对应的分区。counts：各类记录的条数（后台查好的）。"""
         self._clear_layout(self.hist_filters)
         sec = self.sections.get(self.hist_section)
         downloads = self.hist_mode == 'downloads'
@@ -3117,7 +3308,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                  (f'视频 {counts[VIDEO]}', 'film', not downloads and kind == VIDEO, lambda: self._filter_kind(VIDEO)),
                  (f'网盘 {counts[PAN]}', 'folder', not downloads and kind == PAN and sec is None,
                   lambda: self._filter_kind(PAN)),
-                 (f'已下载的视频 {counts["downloads"]}', 'download', downloads and sec is None,
+                 (f'已下载素材 {counts["downloads"]}', 'download', downloads and sec is None,
                   self._show_downloads_here)]
         group = VIDEO if downloads else (PAN if kind == PAN else None)
         if group:
@@ -3158,8 +3349,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.hist_kind = PAN
         self._refresh_history(reset=True)
 
-    def _more_history(self):
-        self._hist_limit += 300
+    def _more_history(self, step=1):
+        self._hist_page = max(0, self._hist_page + step)
+        self.hist_scroll.verticalScrollBar().setValue(0)
         self._refresh_history()
 
     def _reparse_url(self, url):
@@ -3179,27 +3371,27 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.notify('已经在解析列表里了')
 
     def _delete_history(self, row_id):
-        self.history.delete(row_id)
-        self._after_history_change()
+        self._history_write('delete', row_id)
 
     def _clear_history(self):
         if not self.history:
             return
         if self.hist_mode == 'downloads':
-            if not ui.confirm(self, '清空全部视频下载记录？', '只删除记录，不会删除已下载的文件。'
-                              '侧边栏「最近下载」和视频分区里的记录也会清空。', ok='清空', danger=True):
+            if not ui.confirm(self, '清空全部素材下载记录？', '只删除记录，不会删除已下载的文件。'
+                              '侧边栏「最近下载」和素材分区里的记录也会清空。', ok='清空', danger=True):
                 return
-            self.history.clear()
+            self._history_write('clear')
         else:
             kind = self.hist_kind
             what = {VIDEO: '视频的', PAN: '网盘分享的'}.get(kind, '全部')
             extra = '（网盘分区里保存的分享链接也会清空）' if kind != VIDEO else ''
             if not ui.confirm(self, f'清空{what}解析记录？', extra.strip('（）'), ok='清空', danger=True):
                 return
-            self.history.clear_parses(kind)
-        self._after_history_change()
+            self._history_write('clear_parses', kind)
 
     def _after_history_change(self):
+        if self.page == 'library':
+            self.pages['library'].refresh()
         if self.page == 'history':
             self._refresh_history()
         self._refresh_sidebar()
@@ -3209,11 +3401,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     # ------------------------------------------------------------ 托盘 / 系统通知
     def _setup_tray(self):
         self.tray = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
-        self.tray = QSystemTrayIcon(QIcon(app_icon_path()) if app_icon_path() else self.windowIcon(), self)
+        # Keep the menu and the tray alive even if Explorer has not started yet.
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip(APP_NAME)
-        menu = QMenu(self)
+        menu = self.tray_menu = QMenu(self)
         show = QAction('显示主窗口', self)
         show.triggered.connect(self._show_from_tray)
         clip = QAction('解析剪贴板里的链接', self)
@@ -3221,6 +3412,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         quit_ = QAction('退出', self)
         quit_.triggered.connect(self._quit)
         menu.addAction(show)
+        self._receiver.attach(menu)
         menu.addAction(clip)
         menu.addSeparator()
         menu.addAction(quit_)
@@ -3240,16 +3432,21 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.close()
 
     def _hotkey_parse(self):
-        """全局快捷键 / 托盘菜单：弹出窗口并解析剪贴板里的链接。"""
-        self._show_from_tray()
+        """Explicit hotkey requests a non-activating preview for supported works."""
+        from .quick_receive import quick_links
         text = QGuiApplication.clipboard().text()
         self._last_clip = text
         self._hide_clip_bar()
-        res = self._submit_text(text)
-        if res is None:
-            self.notify('剪贴板里没有链接', 'error')
-            return
-        self._notify_submitted(res)
+        works = quick_links(text)
+        if works:
+            self._receiver.receive(works)
+        elif core.extract_urls(text) or pan.magnet_links(text):
+            self._show_from_tray()
+            res = self._submit_text(text)
+            if res is not None:
+                self._notify_submitted(res)
+        else:
+            self._receiver.show('剪贴板里没有可用的链接', '复制作品链接后再试')
 
     def _apply_hotkey(self, silent=False):
         seq = (self.settings.hotkey or '').strip()
@@ -3266,11 +3463,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     # ------------------------------------------------------------ 解析内核更新
     def _check_core_update(self):
-        """后台看解析内核（yt-dlp）有没有新版本。打包版默认直接下载好（重启后生效），源码版只提示。
+        """后台看解析内核（yt-dlp）有没有新版本。按设置下载到私有目录，重启后生效。
         启动后查一次；解析失败、报错像是内核过期时再马上查一次。顺便每周检查一次 YouTube 组件（Deno）。"""
         s = self.settings
         self._core_checked = time.time()
-        auto = s.auto_core_update and getattr(sys, 'frozen', False)
+        auto = s.auto_core_update
         channel, proxy = s.core_channel, (s.proxy or '').strip()
 
         def work():
@@ -3303,7 +3500,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_core_update(self, new, cur):
-        """有新内核，还没下载（源码版 / 关掉了自动更新）。"""
+        """有新内核，还没下载（关掉了自动更新）。"""
         self._core_new, self._core_latest = new, False
         if not self._rerender_outdated():
             self.notify(f'解析内核有新版本 {new}（当前 {cur}），可在 设置 → 解析内核 里一键更新')
@@ -3344,16 +3541,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
         def work():
             try:
-                if getattr(sys, 'frozen', False):
-                    core_update.update_frozen(channel=channel)
-                else:
-                    cmd = [sys.executable.replace('pythonw.exe', 'python.exe'), '-m', 'pip', 'install', '-U',
-                           '--disable-pip-version-check', *(['--pre'] if channel == 'nightly' else []),
-                           'yt-dlp[default,curl-cffi]']
-                    r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=600,
-                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-                    if r.returncode != 0:
-                        raise RuntimeError((r.stdout + r.stderr)[-400:])
+                _, _, updated = core_update.update_frozen(channel=channel)
+                if not updated:
+                    self.bridge.core_latest.emit()
+                    self.bridge.core_retry.emit('当前已是最新内核')
+                    return
                 self.bridge.core_retry.emit('')
             except Exception as e:  # noqa: BLE001
                 self.bridge.core_retry.emit(str(e) or type(e).__name__)
@@ -3407,6 +3599,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         except (OSError, ValueError):
             return
         urls = [u for u in urls if isinstance(u, str)][:200] if isinstance(urls, list) else []
+        if urls:
+            self.bridge.ui_call.emit(lambda: self._retry_in_ui(urls))
+
+    def _retry_in_ui(self, urls):
         if urls and self._submit_urls(urls):
             self.notify(f'解析内核已更新到 {core_update.current_version(block=False)}，正在重新解析刚才失败的 {len(urls)} 个链接',
                         'ok')
@@ -3517,11 +3713,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if row.state == 'ok':
             gallery = core.is_gallery(row.video.info)
             m.addAction(ic('download'), '下载', lambda: self._download_row(token))
-            if not gallery:
+            if not gallery and can_clip(row.video):
                 m.addAction(ic('scissors'), '下载片段…', lambda: self._download_section(token))
             if row.cover_url and not gallery:
                 m.addAction(ic('image'), '保存封面', lambda: self._save_cover(token))
-                if self.thumbs.has_raw(row.cover_url):
+                if self.thumbs.get(row.cover_url):
                     m.addAction(ic('search'), '预览封面', lambda: self._preview_cover(token))
             cm_url = row.video.info.get('webpage_url') or row.url
             if comments.supported(cm_url):
@@ -3546,9 +3742,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         if task.status in (core.DONE, core.EXISTS):
-            m.addAction(ic('play_circle'), '打开文件', lambda: self._open_file(task))
-            if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
-                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
+            m.addAction(ic('play_circle'), '在应用内查看', lambda: self._open_file(task))
+            if task.burned_path and task.filepath and task.filepath != task.burned_path:
+                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: self._view_video(task.video, task.filepath))
         m.addAction(ic('folder'), '打开所在文件夹',
                     lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
@@ -3590,6 +3786,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _open_settings(self, page=None):
         if self.settings_panel is None:
+            from .settings_dialog import SettingsPanel
             self.settings_panel = SettingsPanel(self.central, self)
         self.settings_panel.open_at(page)
 
@@ -3603,7 +3800,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.chip_hdr.update()
         if key in ('codec_preference', 'show_hdr'):
             for row in self.rows.values():
-                if row.state == 'ok':
+                if row.state == 'ok' and not row.video.info.get('material_platform'):
                     row.video.options = core.build_options(row.video.info, s.codec_preference, hdr=s.show_hdr)
                     self._render_result(row)
         elif key == 'sub_langs':
@@ -3644,7 +3841,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _save_settings(self):
         try:
-            self.settings.save()
+            self._bg(deepcopy(self.settings).save, what="保存设置")
         except OSError as e:
             log.warning('保存设置失败: %s', e)
 
@@ -3760,6 +3957,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._bili_retry.stop()
 
     def _bili_login(self, long_term=True):
+        from .bili_dialog import BiliLoginDialog
         dlg = BiliLoginDialog(self, long_term=long_term)
         if dlg.exec() and dlg.account is not None:
             self._bili_reset()
@@ -3793,12 +3991,30 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if state == Qt.ApplicationActive:
             self._refresh_greeting()
             self._bili_recheck_soon()
-        if state != Qt.ApplicationActive or not self.settings.auto_parse_clipboard:
+            self._clipboard_changed()
+
+    def _clipboard_changed(self):
+        if not self.settings.auto_parse_clipboard:
+            return
+        active = QGuiApplication.applicationState() == Qt.ApplicationActive
+        mode = self._receiver.mode
+        if not active and mode == 'off':
             return
         text = QGuiApplication.clipboard().text()
-        if not text or text == self._last_clip:
+        if text == self._last_clip:
             return
         self._last_clip = text
+        self._hide_clip_bar()
+        if not text or len(text) > 65536:
+            return
+        if mode in ('ask', 'auto') and (not active or mode == 'auto'):
+            from .quick_receive import quick_links
+            links = quick_links(text)
+            if links:
+                self._receiver.receive(links, auto=mode == 'auto')
+                return
+            if not active:
+                return
         known = {r.url for r in self.rows.values()}
         urls = [u for u in core.extract_urls(pan.without_magnets(text)) + pan.magnet_links(text) if u not in known]
         if not urls:
@@ -3827,7 +4043,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             return
         msg = logsafe.redact(msg)       # 签名参数、Cookie、Windows 用户名打码（日志是给用户复制出去反馈问题用的）
         prefix = {'warning': '[警告] ', 'error': '[错误] '}.get(level, '')
-        self.log_view.appendPlainText(prefix + msg)
+        if hasattr(self, 'log_view'):
+            self.log_view.appendPlainText(prefix + msg)
+        else:
+            self._log_buffer.append(prefix + msg)
         getattr(log, 'error' if level == 'error' else 'warning' if level == 'warning' else 'info')(msg)
 
     def _refresh_status(self):
@@ -3873,7 +4092,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             parts.append(f'失败 {failed}')
         if speed:
             parts.append(fmt_speed(speed))
-        self.tasks_status.set_full_text('  ·  '.join(parts) + f'　　保存到 {self.settings.download_dir}')
+        if 'tasks' in self.pages:
+            self.tasks_status.set_full_text('  ·  '.join(parts) + f'　　保存到 {self.settings.download_dir}')
         active = n_run + queued
         self.nav_tasks.set_badge(str(active) if active else '')
         now = time.monotonic()
@@ -3885,7 +4105,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def closeEvent(self, event):
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
-        if not self._really_quit and self.settings.close_to_tray and self.tray:
+        if (not self._really_quit and self.settings.close_to_tray and self.tray
+                and QSystemTrayIcon.isSystemTrayAvailable()):
             # 缩小到托盘：下载继续
             event.ignore()
             self.hide()
@@ -3917,6 +4138,20 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self._save_settings()
         self._save_tasks()
+        viewer = getattr(self, '_viewer', None)
+        if viewer:
+            viewer.dispose()
+        if 'library' in self.pages:
+            self.pages['library'].covers.jobs.close()
+        if hasattr(self, '_history_images'):
+            self._history_images.close()
+        if hasattr(self, '_viewer_workers'):
+            self._viewer_workers.shutdown(wait=False, cancel_futures=True)
+        if getattr(self, '_receiver', None):
+            self._receiver.disconnect_host()
+            self._receiver.dismiss()
+        self._shutting_down = True
+        self._io.shutdown(wait=False)
         self.pan.stop()
         if 'app.browser' in sys.modules:        # 用过内置浏览器：关掉还开着的窗口（它开着调试端口，不能留下）
             try:
@@ -3952,7 +4187,7 @@ def setup_app(argv):
     # Fusion 外面再包一层：日志、列表、下拉框这些原生滚动条也画成 Claude 款（和自绘滚动区的一样）
     app._fluent_style = ui.FluentStyle('Fusion')
     app.setStyle(app._fluent_style)
-    _fs = Settings.load()
+    app._startup_settings = _fs = Settings.load()
     theme.set_font_prefs(_fs.font_scale, _fs.side_font_scale, _fs.font_latin, _fs.font_cjk, _fs.font_serif)
     theme.load_fonts()
     f = QFont()
@@ -3960,7 +4195,7 @@ def setup_app(argv):
     f.setPixelSize(theme.fs(13))
     f.setHintingPreference(QFont.PreferNoHinting)
     app.setFont(f)
-    _s = Settings.load()
+    _s = _fs
     theme.apply(app, _s.theme, oled=_s.dark_oled)
     app._chrome = ui.ChromeFilter(app)
     app.installEventFilter(app._chrome)
@@ -3969,16 +4204,10 @@ def setup_app(argv):
             lambda _: theme.mode() == 'system' and theme.apply(app))
     except Exception:  # noqa: BLE001
         pass
-    if app_icon_path():
-        app.setWindowIcon(QIcon(app_icon_path()))
+    path = app_icon_path()
+    if path:
+        app.setWindowIcon(QIcon(path))
     return app
-
-
-# 任务栏分组、系统通知都认这个 ID；沿用旧名字（改了的话已经固定到任务栏的图标就认不出了）。
-# 通知最上面那行的软件名和小图标，Windows 是去开始菜单里找带这个 ID 的快捷方式（安装包建的快捷方式带上了，
-# 见 installer.iss）；找不到就直接显示 ID 原文「VideoDownloader.App」（绿色版、源码运行）。
-# 注册表 HKCU\Software\Classes\AppUserModelId\<ID> 里登记名字对托盘通知不起作用（实测过）
-APP_ID = 'VideoDownloader.App'
 
 
 def run(instance=None):

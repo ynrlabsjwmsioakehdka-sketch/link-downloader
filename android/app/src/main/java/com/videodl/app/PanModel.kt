@@ -509,7 +509,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     // ---- 下载
-    /** BT 种子放在「下载/链接解析下载器/BT 种子」（和「网盘」「Telegram」并列），网盘的在「网盘/<网盘名>」 */
+    /** BT 种子放在「下载/WanxiangDownloader/BT 种子」（和「网盘」「Telegram」并列），网盘的在「网盘/<网盘名>」 */
     fun saveDir(provider: String) = if (provider == "torrent") File(PanEngine.downloadRoot().parentFile, "BT 种子").path
         else File(PanEngine.downloadRoot(), PAN_PROVIDERS[provider] ?: provider).path
 

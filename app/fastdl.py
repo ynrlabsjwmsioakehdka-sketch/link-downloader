@@ -215,6 +215,13 @@ class FastDownloader:
                 m = re.search(r'/(\d+)', cr)
                 final = getattr(resp, 'url', None) or url
                 if code == 206 and m:
+                    # 只消费明确标为单字节的探测响应，连接即可回到本任务的 HTTP 池。
+                    # 忽略 Range 的服务器可能发来整个视频，不能对那种响应做 drain。
+                    if _header(resp, 'Content-Length') == '1' and re.fullmatch(r'bytes\s+0-0/\d+', cr, re.I):
+                        try:
+                            resp.read(1)
+                        except Exception:
+                            pass  # 响应头已提供大小，正文下载仍由原有的重试与分段逻辑负责。
                     # 能用的地址放最前面；有跳转（如抖音播放接口 → CDN）时直接用跳转后的地址，省掉每块一次跳转
                     self.urls.pop(i)
                     self.urls[:0] = [final] if final == url else [final, url]

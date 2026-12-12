@@ -753,18 +753,19 @@ func (d *Download) fill(ctx context.Context, r io.Reader, buf []byte, stall *tim
 			if d.opts.Counter != nil {
 				d.opts.Counter.Add(int64(k))
 			}
-			d.mu.Lock()
-			end := seg.end
-			d.mu.Unlock()
-			if pos+int64(n) >= end {
-				return n, nil // 这一段的结尾已经到了（可能被拆分或接管），不用再读
-			}
+			// 先计入本次接收的全部字节。分段的最后一次读取也要遵守全局限速。
 			if d.opts.Limiter != nil {
 				stall.Stop() // 限速等待不算卡死
 				werr := d.opts.Limiter.WaitN(ctx, k)
 				if werr != nil {
 					return n, werr
 				}
+			}
+			d.mu.Lock()
+			end := seg.end
+			d.mu.Unlock()
+			if pos+int64(n) >= end {
+				return n, nil // 这一段的结尾已经到了（可能被拆分或接管），不用再读
 			}
 			stall.Reset(d.opts.StallTimeout)
 		}

@@ -20,6 +20,8 @@ object PyBridge {
                 MediaCaps.attach(ctx)
                 module.callAttr("set_media_caps", MediaCaps)    // 这台手机能合并 / 播放哪些编码（YouTube 2K、4K）
                 module.callAttr("set_js_engine", JsEngine)      // YouTube 的 JS 验证交给系统 V8
+                Python.getInstance().getModule("ms_vendor.platform_adapters.wechat_video")
+                    .callAttr("set_merger", ArticleMuxer)
                 initialized = true
             }
         }
@@ -58,10 +60,14 @@ object PyBridge {
     }
 
     /** section：-1 = 全部，其它 = 某个分区 */
-    fun historyList(search: String = "", section: Long = -1): JSONArray =
-        JSONArray(module.callAttr("history_list", search, section).toString())
+    fun historyList(search: String = "", section: Long = -1, limit: Int = 500, offset: Int = 0): JSONArray =
+        JSONArray(module.callAttr("history_list", search, section, limit, offset).toString())
+    fun libraryPage(search: String, platform: String, type: String, offset: Int): JSONObject =
+        JSONObject(module.callAttr("library_page", search, platform, type, offset).toString())
+    fun libraryItem(uri: String): JSONArray = JSONArray(module.callAttr("library_item", uri).toString())
+    fun trimCache(keys: Set<String>) { module.callAttr("trim_cache", JSONArray(keys).toString()) }
     fun historyDelete(id: Long) { module.callAttr("history_delete", id) }
-    fun historyClear() { module.callAttr("history_clear") }
+    fun historyClear(): JSONArray = JSONArray(module.callAttr("history_clear").toString())
 
     // ---------------------------------------------------------- 分区（和电脑版共用）
     fun sections(): JSONArray = JSONArray(module.callAttr("history_sections").toString())
@@ -73,8 +79,8 @@ object PyBridge {
                  count: Int, size: Long): Long =
         module.callAttr("parse_add", kind, pkey, title, platform, uploader, url, info, count, size).toLong()
     /** kind：空 = 全部，"video" / "pan"；section：-1 = 不限 */
-    fun parseList(search: String = "", kind: String = "", section: Long = -1, limit: Int = 500): JSONArray =
-        JSONArray(module.callAttr("parse_list", search, kind, section, limit).toString())
+    fun parseList(search: String = "", kind: String = "", section: Long = -1, limit: Int = 500, offset: Int = 0): JSONArray =
+        JSONArray(module.callAttr("parse_list", search, kind, section, limit, offset).toString())
     fun parseCounts(): JSONObject = JSONObject(module.callAttr("parse_counts").toString())
     fun parseRename(id: Long, title: String) { module.callAttr("parse_rename", id, title) }
     fun parseMove(id: Long, sectionId: Long) { module.callAttr("parse_move", id, sectionId) }
@@ -134,10 +140,22 @@ class ProgressCallback(private val onProgress: (Float) -> Unit) {
 
 /** Python 下载时回调：汇报进度、询问是否取消（方法名要和 Python 端一致）。 */
 @Suppress("FunctionName")
-class DownloadCallback(private val onProgress: (Long, Long, Long, String) -> Unit) {
+class DownloadCallback(private val onProgress: (Long, Long, Long, String, Int?) -> Unit) {
     @Volatile var cancelled = false
 
-    fun on_progress(done: Long, total: Long, speed: Long, stage: String) = onProgress(done, total, speed, stage)
+    private val gate = ProgressGate()
+
+    fun on_progress(done: Long, total: Long, speed: Long, stage: String) = deliver(done, total, speed, stage, null)
+
+    fun on_bundle_progress(done: Long, total: Long, speed: Long, stage: String, permille: Int) =
+        deliver(done, total, speed, stage, permille)
+
+    private fun deliver(done: Long, total: Long, speed: Long, stage: String, permille: Int?) {
+        if (!cancelled && gate.accept(android.os.SystemClock.elapsedRealtime(), stage,
+                if (permille == null) total > 0 && done >= total else permille >= 1000)) {
+            onProgress(done, total, speed, stage, permille)
+        }
+    }
 
     fun is_cancelled(): Boolean = cancelled
 }

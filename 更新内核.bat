@@ -1,8 +1,13 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-echo 正在更新解析内核 yt-dlp ...
-".venv\Scripts\python.exe" -m pip install -U --disable-pip-version-check "yt-dlp[default,curl-cffi]"
-echo.
-echo 完成。重新启动程序后生效（打包版需要再运行一次 打包.bat）。
+set "VENV=.venv"
+if not exist "%VENV%\Scripts\python.exe" set "VENV=.venv-build"
+if not exist "%VENV%\Scripts\python.exe" (
+    echo 请按 README 创建 .venv 并安装依赖。
+    exit /b 1
+)
+echo 正在校验并暂存解析内核...
+"%VENV%\Scripts\python.exe" -m app.core_update
+if errorlevel 1 exit /b 1
 pause

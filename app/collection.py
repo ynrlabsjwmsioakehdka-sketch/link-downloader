@@ -31,6 +31,11 @@ def _bilibili(info, url):
     bvid = m.group(0)
     data = bilibili._session_with_cookies().get(
         'https://api.bilibili.com/x/web-interface/view', params={'bvid': bvid}, timeout=10).json().get('data') or {}
+    return bilibili_from_view(data, bvid, url)
+
+
+def bilibili_from_view(data, bvid, url):
+    """已有 view 数据时复用同一份选集规则，避免再次请求。"""
     season = data.get('ugc_season')
     if season:
         eps = [e for sec in season.get('sections') or [] for e in sec.get('episodes') or []]

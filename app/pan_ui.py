@@ -1348,10 +1348,21 @@ class PanMixin:
         self.pan.captcha.connect(self._pan_on_captcha)
         self.pan.failed.connect(lambda msg: self._append_log('error', f'网盘：{msg}'))
         self.pan.ready.connect(self._pan_on_ready)
-        if self.history:
-            for row in self.history.batches(('active', 'done')):
+
+    def _restore_pan_batches(self):
+        def ready(rows):
+            for row in rows:
                 self.pan_batches[row['id']] = Batch(row)
-        QTimer.singleShot(300, lambda: self.pan.start(self.settings.download_dir))
+            QTimer.singleShot(300, self, lambda: self.pan.start(self.settings.download_dir))
+        def load():
+            try:
+                return self.history.batches(('active', 'done')) if self.history else []
+            except Exception:
+                return []
+        self._bg(load, ready, '恢复网盘记录')
+
+    def _history_write_batch(self, bid, state):
+        self._bg(lambda: self.history.update_batch(bid, state=state), what='保存批次')
 
     def _pan_on_ready(self, data):
         self._pan_apply_proxy()
@@ -1360,7 +1371,7 @@ class PanMixin:
                 # 上次就已经全部下完的批次：和视频一样，重新打开软件后不再列在「下载」页（下载历史里还有）
                 self.pan.call('removeMany', {'ids': list(b.task_ids), 'deleteFile': False})
                 if self.history and b.id > 0:
-                    self.history.update_batch(b.id, state='cleared')
+                    self._history_write_batch(b.id, 'cleared')
                 self.pan_batches.pop(b.id, None)
                 continue
             self._pan_add_view(b)
@@ -1449,24 +1460,34 @@ class PanMixin:
         url = card.share_url() if card is not None else link.get('url', '')
         row = {'id': None, 'provider': provider, 'share_id': link.get('id', ''), 'title': title, 'url': url,
                'save_dir': save_dir, 'task_ids': ids, 'ts': now(), 'state': 'active', 'record_id': None}
-        if self.history:
-            row['id'] = self.history.add_batch(provider, row['share_id'], title, url, save_dir, ids)
-        else:
-            row['id'] = -len(self.pan_batches) - 1
+        def persist():
+            try:
+                if self.history:
+                    return self.history.add_batch(provider, row['share_id'], title, url, save_dir, ids)
+            except Exception:
+                return None
+        def added_batch(bid):
+            row['id'] = bid or min([0, *self.pan_batches]) - 1
+            self._pan_render_added(row, card)
+        self._bg(persist, added_batch, '保存批次')
+
+    def _pan_render_added(self, row, card):
         b = Batch(row)
         self.pan_batches[b.id] = b
         if self.cloud_wanted():
             self.cloud_flag_batch(b.id)
         self._pan_add_view(b)
-        if card is not None:
+        if card is not None and shiboken6.isValid(card):
             line = PanBatchView(self, b, compact=True)
             card.lines.addWidget(line)
             self.pan_lines[b.id] = line
+        self._pan_check_batches()
         self._refresh_status()
 
     def _pan_add_view(self, b):
         if b.id in self.pan_views:
             return
+        self.pages['tasks']
         view = PanBatchView(self, b, compact=False)
         self.task_list.insertWidget(0, view)
         self.pan_views[b.id] = view
@@ -1505,7 +1526,7 @@ class PanMixin:
             if st['total'] == 0:          # 任务都被删了
                 b.state = 'done' if b.record_id else 'cleared'
                 if self.history and b.id > 0:
-                    self.history.update_batch(b.id, state=b.state)
+                    self._history_write_batch(b.id, b.state)
                 if b.state == 'cleared':
                     self._pan_drop_views(b.id)
                 continue
@@ -1514,7 +1535,7 @@ class PanMixin:
             if st['done'] == st['total']:
                 b.state = 'done'
                 if self.history and b.id > 0:
-                    self.history.update_batch(b.id, state='done')
+                    self._history_write_batch(b.id, 'done')
                 what = {'telegram': 'Telegram', 'torrent': 'BT '}.get(b.provider, '网盘')
                 self.notify(f'{what}下载完成：{b.title}', 'ok')
                 self.cloud_batch_finished(b)
@@ -1552,7 +1573,7 @@ class PanMixin:
         self.pan.call('removeMany', {'ids': ids, 'deleteFile': False})
         b.state = 'done' if b.record_id else 'cleared'
         if self.history and b.id > 0:
-            self.history.update_batch(b.id, state='cleared')
+            self._history_write_batch(b.id, 'cleared')
         self.pan_batches.pop(b.id, None)
         self._pan_drop_views(b.id)
 
@@ -1568,7 +1589,7 @@ class PanMixin:
             delete_files = choice == 'drop'
         self.pan.call('removeMany', {'ids': list(b.task_ids), 'deleteFile': bool(delete_files)})
         if self.history and b.id > 0:
-            self.history.update_batch(b.id, state='cleared')
+            self._history_write_batch(b.id, 'cleared')
         self.pan_batches.pop(b.id, None)
         self._pan_drop_views(b.id)
 

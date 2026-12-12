@@ -1,4 +1,4 @@
-"""Douyin work parser and downloader.
+"""Douyin work parser.
 
 The parser supports regular video works and image/note works from Douyin share
 text. It intentionally returns a resource list instead of a single URL so the
@@ -8,16 +8,13 @@ UI can handle videos and image albums through the same flow.
 from __future__ import annotations
 
 import json
-import mimetypes
 import re
-from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import urlsplit, urlencode
 
 import requests
 
-
-ProgressCallback = Callable[[int, int], None]
+from ms_vendor.core.http import TIMEOUT, metadata_session
 
 
 class DouyinParser:
@@ -33,7 +30,7 @@ class DouyinParser:
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Connection": "keep-alive",
         }
-        self.session = requests.Session()
+        self.session = metadata_session()
         self.session.headers.update(self.headers)
 
     def extract_url_from_share_text(self, share_text: str) -> str | None:
@@ -46,7 +43,7 @@ class DouyinParser:
             r"https?://m\.douyin\.com/share/(?:video|note)/\d+/?(?:\?[^\s<>\"'，。；！？]*)?",
         ]
         for pattern in patterns:
-            match = re.search(pattern, share_text)
+            match = re.search(pattern, share_text, re.I)
             if match:
                 return match.group(0)
         return None
@@ -54,13 +51,13 @@ class DouyinParser:
     def resolve_share_url(self, url: str) -> str:
         """Follow short-link redirects and return the final URL."""
 
-        if "v.douyin.com" not in url:
+        if urlsplit(url).hostname != "v.douyin.com":
             return url
 
         response = self.session.get(
             url,
             allow_redirects=True,
-            timeout=20,
+            timeout=TIMEOUT,
             headers=self.headers,
         )
         response.raise_for_status()
@@ -128,67 +125,40 @@ class DouyinParser:
                 return result
 
             page_url = f"https://www.iesdouyin.com/share/{work_type}/{work_id}"
-            response = self.session.get(page_url, timeout=25, headers=self.headers)
-            response.raise_for_status()
-
-            router_data = self._extract_router_data(response.text)
+            with self.session.get(page_url, timeout=TIMEOUT, headers=self.headers) as response:
+                if response.status_code in (401, 403, 429):
+                    return dict(result, stop_fallback=True, error=(
+                        "抖音请求过于频繁，请稍后重试" if response.status_code == 429 else
+                        "抖音拒绝公开访问，请在抖音内确认作品是否可见"))
+                response.raise_for_status()
+                content = response.text
+            router_data = self._extract_router_data(content)
             if not router_data:
                 result["error"] = "无法从页面中提取作品数据"
                 return result
 
-            item = self._extract_first_item(router_data)
+            item = self._extract_first_item(router_data, work_id)
             if not item:
-                result["error"] = "未找到作品信息，作品可能已删除、私密或需要登录"
+                # Some notes return a successful page with an app-only notice but
+                # no album. App icons and suggested clips are not the shared work.
+                if work_type == "note" and self._note_requires_app(router_data, work_id, content):
+                    return dict(result, stop_fallback=True,
+                                error="未取得图集，抖音分享页提示请在抖音内观看。请确认作品可见后重新分享")
+                result["error"] = "公开分享页未返回作品数据"
                 return result
 
-            content_type = "note" if item.get("images") else "video"
-            aweme_id = str(item.get("aweme_id") or work_id)
-            assets = (
-                self._build_note_assets(item, aweme_id)
-                if content_type == "note"
-                else self._build_video_assets(item, aweme_id)
-            )
-
-            if not assets:
-                result["error"] = "未找到可下载资源"
-                return result
-
-            result.update(
-                {
-                    "success": True,
-                    "content_type": content_type,
-                    "aweme_id": aweme_id,
-                    "title": item.get("desc") or "未命名作品",
-                    "author": item.get("author", {}).get("nickname") or "未知作者",
-                    "cover": self._extract_cover(item),
-                    "assets": assets,
-                    "asset_count": len(assets),
-                }
-            )
-
-            if content_type == "video":
-                result["video_url"] = assets[0]["url"]
+            return self.result_from_item(item, source_url, final_url)
 
         except requests.exceptions.Timeout:
             result["error"] = "请求超时，请检查网络连接"
         except requests.exceptions.ConnectionError:
             result["error"] = "网络连接失败，请检查网络"
         except requests.RequestException as exc:
-            result["error"] = f"请求失败: {exc}"
+            result["error"] = f"请求失败（{type(exc).__name__}）"
         except Exception as exc:  # Keep UI-facing parser failures readable.
-            result["error"] = f"解析失败: {exc}"
+            result["error"] = f"解析失败（{type(exc).__name__}）"
 
         return result
-
-    def download_video(
-        self,
-        video_url: str,
-        save_path: str,
-        progress_callback: ProgressCallback | None = None,
-    ) -> dict[str, Any]:
-        """Backward-compatible video downloader."""
-
-        return self.download_url(video_url, save_path, progress_callback)
 
     def result_from_item(self, item: dict[str, Any], source_url: str, final_url: str | None = None) -> dict[str, Any]:
         """Normalize the selected item obtained by HTTP or the same browser session."""
@@ -212,84 +182,29 @@ class DouyinParser:
         }
         if content_type == "video":
             result["video_url"] = assets[0]["url"]
-        return result
-
-    def download_url(
-        self,
-        url: str,
-        save_path: str | Path,
-        progress_callback: ProgressCallback | None = None,
-    ) -> dict[str, Any]:
-        """Stream a URL to disk."""
-
-        result = {"success": False, "error": None, "content_type": None}
-        headers = {"User-Agent": self.headers["User-Agent"], "Referer": self.headers.get("Referer", "https://www.iesdouyin.com/")}
-        save_path = Path(save_path)
-        partial_path = save_path.with_suffix(save_path.suffix + ".part")
-
-        try:
-            with self.session.get(
-                url,
-                stream=True,
-                timeout=90,
-                headers=headers,
-                allow_redirects=True,
-            ) as response:
-                response.raise_for_status()
-                total_size = int(response.headers.get("content-length") or 0)
-                result["content_type"] = response.headers.get("content-type")
-
-                if "text/" in (response.headers.get("content-type") or "").lower():
-                    raise ValueError("服务器返回网页，视频地址可能已失效")
-                downloaded = 0
-                save_path.parent.mkdir(parents=True, exist_ok=True)
-                with partial_path.open("wb") as file:
-                    for chunk in response.iter_content(chunk_size=1024 * 64):
-                        if not chunk:
-                            continue
-                        file.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_callback:
-                            progress_callback(downloaded, total_size)
-                if not downloaded or (total_size and downloaded != total_size):
-                    raise ValueError("视频文件下载不完整")
-                with partial_path.open("rb") as file:
-                    prefix = file.read(32)
-                if prefix[4:8] != b"ftyp":
-                    raise ValueError("下载内容不是有效的 MP4 视频")
-            partial_path.replace(save_path)
-            result["success"] = True
-        except requests.exceptions.Timeout:
-            result["error"] = "下载超时，请重试"
-        except requests.exceptions.ConnectionError:
-            result["error"] = "网络连接中断"
-        except requests.RequestException as exc:
-            result["error"] = f"下载请求失败: {type(exc).__name__}"
-        except Exception as exc:
-            result["error"] = f"下载失败: {exc}"
-
-        finally:
-            partial_path.unlink(missing_ok=True)
-        return result
-
-    def fetch_bytes(self, url: str) -> tuple[bytes, str | None]:
-        """Fetch an image-like asset into memory."""
-
-        headers = {
-            "User-Agent": self.headers["User-Agent"],
-            "Referer": self.headers.get("Referer", "https://www.iesdouyin.com/"),
+            result["duration"] = int(assets[0].get("duration") or 0) / 1000
+        result["_request_headers"] = {
+            "User-Agent": self.headers["User-Agent"], "Referer": "https://www.iesdouyin.com/"
         }
-        response = self.session.get(url, timeout=90, headers=headers, allow_redirects=True)
-        response.raise_for_status()
-        return response.content, response.headers.get("content-type")
+        return result
 
     def _extract_router_data(self, html: str) -> dict[str, Any] | None:
-        match = re.search(r"window\._ROUTER_DATA\s*=\s*({.*?})</script>", html, re.DOTALL)
+        match = re.search(r"window\._ROUTER_DATA\s*=\s*", html, re.DOTALL)
         if not match:
             return None
-        return json.loads(match.group(1))
+        return json.JSONDecoder().raw_decode(html, match.end())[0]
 
-    def _extract_first_item(self, router_data: dict[str, Any]) -> dict[str, Any] | None:
+    @staticmethod
+    def _note_requires_app(data, work_id, content):
+        values = (data.get("loaderData") or {}).values()
+        if not any(isinstance(v, dict) and str(v.get("itemId")) == work_id for v in values):
+            return False
+        # Do not match app prompts embedded in scripts or default translations.
+        visible = re.sub(r"(?is)<(script|style|template)\b[^>]*>.*?</\1\s*>|<!--.*?-->", "", content)
+        visible = re.sub(r"<[^>]*>|\s+", "", visible)
+        return "请尝试在抖音内观看" in visible
+
+    def _extract_first_item(self, router_data: dict[str, Any], work_id=None) -> dict[str, Any] | None:
         loader_data = router_data.get("loaderData", {})
         for value in loader_data.values():
             if not isinstance(value, dict):
@@ -298,32 +213,32 @@ class DouyinParser:
             if not isinstance(video_info, dict):
                 continue
             item_list = video_info.get("item_list") or []
-            if item_list:
-                return item_list[0]
+            for item in item_list:
+                if isinstance(item, dict) and (not work_id or str(item.get("aweme_id")) == work_id):
+                    return item
         return None
 
     def _build_video_assets(self, item: dict[str, Any], aweme_id: str) -> list[dict[str, Any]]:
         video_data = item.get("video") or {}
         play_addr = video_data.get("play_addr") or {}
-        url_list = play_addr.get("url_list") or []
+        url_list = self._valid_urls(play_addr.get("url_list"))
         video_uri = play_addr.get("uri") or ""
-
-        if url_list:
-            url = url_list[0].replace("playwm", "play")
-        elif video_uri:
-            url = (
-                "https://aweme.snssdk.com/aweme/v1/play/"
-                f"?video_id={video_uri}&ratio=1080p&line=0&watermark=0"
-            )
-        else:
+        if not url_list and video_uri:
+            query = urlencode({"video_id": video_uri, "ratio": "1080p", "line": 0})
+            url_list.append(f"https://aweme.snssdk.com/aweme/v1/play/?{query}")
+        if not url_list:
             return []
+        # Only normalize the playback endpoint, never alter a signed query.
+        candidates = list(dict.fromkeys([u.replace("/playwm/", "/play/", 1)
+                                         if "/playwm/" in urlsplit(u).path else u
+                                         for u in url_list] + url_list))
 
         return [
             {
                 "type": "video",
                 "index": 1,
-                "url": url,
-                "backup_urls": [entry.replace("playwm", "play") for entry in url_list if entry and entry.replace("playwm", "play") != url],
+                "url": candidates[0],
+                "backup_urls": candidates[1:],
                 "filename": f"{aweme_id}.mp4",
                 "extension": ".mp4",
                 "width": video_data.get("width"),
@@ -335,38 +250,33 @@ class DouyinParser:
     def _build_note_assets(self, item: dict[str, Any], aweme_id: str) -> list[dict[str, Any]]:
         assets = []
         for index, image_info in enumerate(item.get("images") or [], start=1):
-            original_url_list = image_info.get("url_list") or []
-            watermark_url_list = image_info.get("download_url_list") or []
-            original_url = self._first_url(original_url_list)
-            watermark_url = self._first_url(watermark_url_list)
-            url = original_url or watermark_url
-            if not url:
+            originals = self._valid_urls(image_info.get("url_list"))
+            marked = self._valid_urls(image_info.get("download_url_list"))
+            urls = list(dict.fromkeys(originals + marked))
+            if not urls:
                 continue
-
-            source = "original_cdn" if original_url else "watermark_fallback"
-            assets.append(
-                {
-                    "type": "image",
-                    "index": index,
-                    "url": url,
-                    "preview_url": original_url or watermark_url or url,
-                    "watermark_url": watermark_url,
-                    "fallback_url": watermark_url if watermark_url and watermark_url != url else None,
-                    "source": source,
-                    "is_original": bool(original_url),
-                    "filename": f"{index:02d}.jpg",
-                    "extension": ".jpg",
-                    "width": image_info.get("width"),
-                    "height": image_info.get("height"),
-                    "uri": image_info.get("uri"),
-                    "aweme_id": aweme_id,
-                }
-            )
+            assets.append({
+                "type": "image", "index": index, "url": urls[0], "preview_url": urls[0],
+                "original_urls": originals, "watermark_urls": marked, "backup_urls": urls[1:],
+                "source": "original_cdn" if originals else "watermark_fallback",
+                "is_original": bool(originals), "filename": f"{index:02d}.jpg",
+                "width": image_info.get("width"), "height": image_info.get("height"),
+            })
+            if image_info.get("video"):
+                for clip in self._build_video_assets(image_info, aweme_id):
+                    clip.update(type="live", index=index, filename=f"{index:02d}.mp4")
+                    assets.append(clip)
+        music = item.get("music") or {}
+        tracks = self._valid_urls((music.get("play_url") or {}).get("url_list"))
+        if tracks and assets:
+            assets.append({"type": "audio", "url": tracks[0], "backup_urls": tracks[1:],
+                           "filename": "背景音乐.mp3", "index": 1})
         return assets
 
     @staticmethod
-    def _first_url(url_list: list[str] | None) -> str | None:
-        return next((candidate for candidate in url_list or [] if candidate), None)
+    def _valid_urls(urls):
+        return list(dict.fromkeys(u for u in urls or [] if isinstance(u, str)
+                                  and u.startswith(("https://", "http://"))))
 
     def _extract_cover(self, item: dict[str, Any]) -> str | None:
         if item.get("images"):
@@ -377,18 +287,3 @@ class DouyinParser:
         video_cover = (item.get("video") or {}).get("cover") or {}
         url_list = video_cover.get("url_list") or []
         return url_list[0] if url_list else None
-
-
-def guess_extension(url: str, content_type: str | None = None) -> str:
-    """Return a reasonable extension for fallback file names."""
-
-    if content_type:
-        extension = mimetypes.guess_extension(content_type.split(";")[0].strip())
-        if extension:
-            return ".jpg" if extension == ".jpe" else extension
-
-    path = urlparse(url).path
-    extension = Path(path).suffix.lower()
-    if extension:
-        return extension
-    return ".bin"
