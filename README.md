@@ -8,6 +8,8 @@
 
 ## 2.12.0 首次使用
 
+[Windows 安装版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-windows-setup.exe) · [Windows 便携版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-windows.zip) · [Android 正式包](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-android.apk) · [浏览器扩展](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-extension.zip) · [校验文件](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/SHA256SUMS)
+
 旧的 v2.8.0 安装包不会自动切到新更新源。请从本仓库的实际发布页选择同版本的万象下载器安装包，或从源码启动。下表中的文件名对应本版构建配置。
 
 | 系统 | 安装方式 |
@@ -58,7 +60,7 @@ python -m venv .venv
 
 ## 本版验证范围
 
-已在 Windows 运行原生查看器、实际视频解码和打包程序。Android 编译并检查调试 APK，运行包内 Python 解析器。设备端播放、剪辑、系统权限与正式升级仍需真机验证。视频号公开样本未返回可下载流。详见下方的分项记录。
+已在 Windows 运行原生查看器、实际视频解码和打包程序。Android 已通过云端无签名构建和本地正式签名验包，已复核线上 APK。设备端播放、剪辑、系统权限与正式升级仍需真机验证。视频号公开样本未返回可下载流。详见下方的分项记录。
 
 ## 工程资料
 
