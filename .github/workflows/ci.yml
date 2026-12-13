@@ -57,6 +57,9 @@ jobs:
       - name: Windows 更新弹窗
         if: runner.os == 'Windows'
         run: python tools/review_update.py
+      - name: Windows 安装版与便携版取消、文件校验和重试
+        if: runner.os == 'Windows'
+        run: python tools/review_update_errors.py
       - name: Windows 气泡点击、忽略、去重和历史翻页
         if: runner.os == 'Windows'
         run: python tools/review_desktop211.py

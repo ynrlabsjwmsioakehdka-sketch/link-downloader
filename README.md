@@ -1,25 +1,39 @@
 # 万象下载器
 
+**2.12.1**　[下载后如何查看](docs/PRD.md) · [六平台实测](docs/解析复验.md) · [Windows 查看](docs/查看复验.md) · [Android 查看](docs/手机端复验.md) · [整体验收](docs/实测报告-2.12.1.md) · [发版说明](发布说明/2.12.1.md)
+
+这次修复手机已下载封面和解析历史的本地查看、电脑离线文章二次导出，并在 Android 正式构建接入可校验的安装流程。测试 APK 的应用标识独立，不会覆盖正式版或读取其私有历史。
+
 粘贴一段分享文字，选择想保存的内容，直接进入下载队列。Windows 使用 PySide6，Android 使用 Compose。两端共享解析内核、素材适配器和多连接下载器。
 
 [自有 Releases](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases) · [使用指南](docs/操作指南.md) · [2.12 验收](docs/实测报告-2.12.md) · [2.11 实测报告](docs/实测报告-2.11.md) · [性能对比](docs/性能基准-2.11.md) · [问题反馈](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/issues)
 
 ![Windows 深色界面，使用离线样例展示不同类型的结果卡片](docs/screenshots/dark.png)
 
-## 2.12.0 首次使用
+## 2.12.1 首次使用
 
-[Windows 安装版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-windows-setup.exe) · [Windows 便携版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-windows.zip) · [Android 正式包](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-android.apk) · [浏览器扩展](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/WanxiangDownloader-2.12.0-extension.zip) · [校验文件](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.0/SHA256SUMS)
+[Windows 安装版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.1/WanxiangDownloader-2.12.1-windows-setup.exe) · [Windows 便携版](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.1/WanxiangDownloader-2.12.1-windows.zip) · [Android 正式包](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.1/WanxiangDownloader-2.12.1-android.apk) · [浏览器扩展](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.1/WanxiangDownloader-2.12.1-extension.zip) · [校验文件](https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/download/v2.12.1/SHA256SUMS)
 
 旧的 v2.8.0 安装包不会自动切到新更新源。请从本仓库的实际发布页选择同版本的万象下载器安装包，或从源码启动。下表中的文件名对应本版构建配置。
 
 | 系统 | 安装方式 |
 | --- | --- |
-| Windows 10/11 x64 | 运行 `WanxiangDownloader-2.12.0-windows-setup.exe`。后续支持在应用内检查并安装升级。 |
-| Windows 便携版 | 完整解压 `WanxiangDownloader-2.12.0-windows.zip` 后运行 `万象下载器\WanxiangDownloader.exe`。 |
-| Android 10+ arm64 | 仅安装发布页提供的正式签名包 `WanxiangDownloader-2.12.0-android.apk`。如未提供，请保留原版。 |
-| Chrome / Edge | 解压 `WanxiangDownloader-2.12.0-extension.zip`，按[扩展说明](extension/README.md)加载，在电脑端确认一次授权。 |
+| Windows 10/11 x64 | 运行 `WanxiangDownloader-2.12.1-windows-setup.exe`。后续支持在应用内检查并安装升级。 |
+| Windows 便携版 | 完整解压 `WanxiangDownloader-2.12.1-windows.zip` 后运行 `万象下载器\WanxiangDownloader.exe`。 |
+| Android 10+ arm64 | 仅安装发布页提供的正式签名包 `WanxiangDownloader-2.12.1-android.apk`。如未提供，请保留原版。 |
+| Chrome / Edge | 解压 `WanxiangDownloader-2.12.1-extension.zip`，按[扩展说明](extension/README.md)加载，在电脑端确认一次授权。 |
+
+Windows 安装版和便携版均未使用 Authenticode 代码签名。首次下载请对照上方校验文件核验 SHA256。
 
 Windows 版数据保存在 `%APPDATA%\WanxiangDownloader`。素材默认放在用户下载目录的 `WanxiangDownloader` 下，支持改目录及按平台、作者分层。Android 视频、归档包写入系统下载目录，图片和实况保存到相册。
+
+## 软件更新
+
+从设置中检查新版本，或点击首页的新版本提示。查看更新说明后点「下载并安装」，下载时可取消。应用会核对 GitHub 正式附件的大小和 SHA-256。
+
+- Windows 安装版先保存任务，再交给安装程序。便携版退出后替换程序文件，保留一份旧程序。两种方式更新成功后都会重新打开。
+- Android 首次需要允许万象下载器安装应用。返回后自动复核 APK，最后由你在系统安装器确认更新。请先完成队列中的任务。
+- 2.12.0 Android 和便携版仍沿用旧版入口，首次请从上方下载新版。旧品牌「链接解析下载器」的应用标识与新版不同，Android 需要单独安装，不能自动继承旧应用的私有数据。
 
 ## 从浏览器发送作品
 
@@ -60,10 +74,10 @@ python -m venv .venv
 
 ## 本版验证范围
 
-已在 Windows 运行原生查看器、实际视频解码和打包程序。Android 已通过云端无签名构建和本地正式签名验包，已复核线上 APK。设备端播放、剪辑、系统权限与正式升级仍需真机验证。视频号公开样本未返回可下载流。详见下方的分项记录。
+桌面、Android 模拟器与线上升级的实测范围见[升级验收](docs/实测报告-2.12.1.md)。不同手机的权限页、解码器和后台策略仍需实机验证。视频号公开样本未返回可下载流。详见下方的分项记录。
 
 ## 工程资料
 
-[本轮验收](docs/实测报告-2.12.md) · [性能对比](docs/性能基准-2.11.md) · [PRD](docs/PRD.md) · [架构与迁移](docs/架构.md) · [更新与发布](docs/更新与发布.md) · [六平台历史实测](docs/实测报告.md) · [公众号专项](docs/公众号验收.md) · [受限样本](docs/平台-2.11.md) · [迭代记录](docs/迭代记录.md) · [Release 说明](发布说明/2.12.0.md)
+[本轮验收](docs/实测报告-2.12.1.md) · [性能对比](docs/性能基准-2.11.md) · [PRD](docs/PRD.md) · [架构与迁移](docs/架构.md) · [更新与发布](docs/更新与发布.md) · [六平台历史实测](docs/实测报告.md) · [公众号专项](docs/公众号验收.md) · [受限样本](docs/平台-2.11.md) · [迭代记录](docs/迭代记录.md) · [Release 说明](发布说明/2.12.1.md)
 
 本工程在 link-downloader 和万象素材台的基础上演进，沿用 [GPL-3.0](LICENSE)。保留原作者 Copyright (C) 2026 MoyerZhang-Claude 及[第三方声明](THIRD_PARTY_NOTICES.md)。各平台商标仅用于识别对应的服务。使用本软件不产生第三方内容授权。反馈问题时请勿提交个人登录信息、临时下载地址或私密内容。

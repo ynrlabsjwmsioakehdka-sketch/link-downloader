@@ -7,16 +7,13 @@ on:
         required: true
         default: '2.12.0'
         description: 原版本号
-  push:
-    branches: ['qa-upgrade-2121']
-    paths: ['tools/review_upgrade.py', '.github/workflows/windows-upgrade.yml']
 
 permissions:
   contents: read
 
 jobs:
   exercise:
-    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qa-upgrade-2121')
+    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 32
     env:

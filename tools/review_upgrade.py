@@ -215,11 +215,6 @@ def exercise():
                 subprocess.Popen([exe], cwd=root)
             close_client(exe, OLD, home, kind + '-before')
             assert fixtures(home, False) == fingerprint
-            if kind == 'setup' and os.getenv('GITHUB_REF') == 'refs/heads/qa-upgrade-2121':
-                for _ in range(36):
-                    if app_update.check('windows', current=OLD, timeout=20):
-                        break
-                    time.sleep(25)
             subprocess.run([sys.executable, __file__, str(root), kind], check=True, timeout=250)
             close_client(exe, APP_VERSION, home, kind + '-after')
             assert fixtures(home, False) == fingerprint
