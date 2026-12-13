@@ -1,0 +1,50 @@
+name: Windows 覆盖升级与扩展重连
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        type: string
+        required: true
+        default: '2.12.0'
+        description: 原版本号
+  push:
+    branches: ['qa-upgrade-2121']
+    paths: ['tools/review_upgrade.py', '.github/workflows/windows-upgrade.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  exercise:
+    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qa-upgrade-2121')
+    runs-on: windows-latest
+    timeout-minutes: 32
+    env:
+      PYTHONUTF8: '1'
+      BASELINE: ${{ inputs.baseline || '2.12.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: 安装 Qt 与隔离的 Chromium
+        run: |
+          python -m pip install -r requirements.txt -r requirements-material.txt psutil playwright
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m playwright install chromium --no-shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/prepare_ffmpeg.py
+      - name: 安装旧版、下载并校验新包、安装重启后检查用户数据
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -u tools/review_upgrade.py
+      - name: 上传更新进度与扩展截图
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-upgrade
+          path: build/upgrade-evidence/
+          retention-days: 14
+          if-no-files-found: warn
