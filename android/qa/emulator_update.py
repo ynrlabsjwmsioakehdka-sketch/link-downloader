@@ -99,7 +99,7 @@ def snapshot(name):
 
 def nodes():
     try:
-        shell('uiautomator dump /sdcard/view.xml', timeout=20)
+        shell('rm -f /sdcard/view.xml && uiautomator dump /sdcard/view.xml', timeout=20)
         return list(ET.fromstring(shell('cat /sdcard/view.xml')).iter('node'))
     except (ET.ParseError, subprocess.SubprocessError):
         return []
@@ -208,6 +208,10 @@ def seed(uid):
     shell(f'mkdir -p {DATA}/files/pan && chown {uid}:{uid} {DATA}/files/pan && restorecon {DATA}/files/pan')
     write_fixture(uid, 'files/pan/tasks.json', json.dumps({'tasks': tasks}).encode())
     shell(f'mkdir -p {DATA}/shared_prefs && chown {uid}:{uid} {DATA}/shared_prefs && restorecon {DATA}/shared_prefs')
+    if SIMULATED:
+        # A fully completed batch is intentionally retired at engine startup.
+        # A mixed batch persists both the completed file and the paused transfer.
+        batches = [dict(batches[0], state='active', taskIds=[t['id'] for t in tasks])]
     write_fixture(uid, 'shared_prefs/pan.xml', prefs(batches=json.dumps(batches)))
     write_settings(uid, check_updates=False)
 
@@ -221,12 +225,15 @@ def verify(version):
     # AVD 统一为 1080×2160、420 dpi，首页的菜单/任务图标没有 accessibility label。
     shell('input tap 1000 135')
     locate(TASK)
-    locate(PAUSED)
     if SIMULATED:
         locate('已暂停')
-        locate('已完成')
+        click('查看每个文件')
+        locate(PAUSED)
+        locate('完成')
         report(f'{version} 独立 x86_64 网盘引擎已恢复已完成和暂停的任务状态')
-    elif 'libpanengine.so' in shell('logcat -d -b crash -t 200'):
+    else:
+        locate(PAUSED)
+    if not SIMULATED and 'libpanengine.so' in shell('logcat -d -b crash -t 200'):
         report(f'{version} 模拟器 ARM 转译层报告网盘子进程异常，仅确认任务列表及落盘进度，未验证引擎实际续传')
     snapshot(version + '-task')
     shell('input keyevent BACK')
@@ -248,7 +255,9 @@ def verify(version):
     require(settings.findtext("string[@name='nickname']") == 'QA-Upgrade' and
             settings.find("int[@name='connections']").get('value') == '5', '设置丢失')
     batches = json.loads(ET.fromstring(read_fixture('shared_prefs/pan.xml')).findtext("string[@name='batches']"))
-    require(batches[0]['taskIds'] == ['qa-test-task'] and batches[0]['state'] == 'done', '任务信息变化')
+    expected = [(['qa-test-task', 'qa-test-paused'], 'active')] if SIMULATED else [
+        (['qa-test-task'], 'done'), (['qa-test-paused'], 'active')]
+    require([(b['taskIds'], b['state']) for b in batches] == expected, '任务信息变化')
     tasks = json.loads(read_fixture('files/pan/tasks.json'))['tasks']
     require({t['id']: (t['status'], t['downloaded']) for t in tasks} == {
         'qa-test-task': ('completed', 1048576), 'qa-test-paused': ('paused', 262144)}, '已暂停或已完成任务进度变化')
