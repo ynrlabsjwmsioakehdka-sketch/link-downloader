@@ -23,6 +23,16 @@ on:
         type: boolean
         required: false
         default: false
+      state_fixtures:
+        description: '模拟安装时同时检查登录、历史、任务等状态'
+        type: boolean
+        required: false
+        default: false
+      install_only:
+        description: '仅用于正式包。记录应用启动结果，只验收正式安装、UID 和落盘数据'
+        type: boolean
+        required: false
+        default: false
       candidate_run:
         description: '可选，同仓库已通过签名的工作流编号，不填则下载公开 Release'
         type: string
@@ -45,6 +55,8 @@ jobs:
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       ANDROID_SERIAL: emulator-5554
       SIMULATED: ${{ inputs.simulated }}
+      STATE_FIXTURES: ${{ inputs.state_fixtures }}
+      INSTALL_ONLY: ${{ inputs.install_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

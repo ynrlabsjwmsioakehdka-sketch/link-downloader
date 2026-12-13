@@ -16,6 +16,8 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = 'io.github.ynrlabsjwmsioakehdka.wanxiang'
 SIMULATED = os.getenv('SIMULATED') == 'true'
+STATE_FIXTURES = os.getenv('STATE_FIXTURES') == 'true'
+INSTALL_ONLY = os.getenv('INSTALL_ONLY') == 'true'
 if SIMULATED:
     PACKAGE += '.upgradeprobe'
 ACTIVITY = PACKAGE + '/com.videodl.app.MainActivity'
@@ -135,6 +137,11 @@ def install(version, replace=False):
     uid = shell('stat -c %u ' + DATA)
     require(uid.isdigit() and int(uid) >= 10000, '无效的应用 UID')
     report(f'Android 已安装 {version}，versionCode {code}，UID {uid}，覆盖安装 {replace}')
+    if SIMULATED and STATE_FIXTURES and version == OLD:
+        # Prepare the same persistent state before the simulated installer changes the package.
+        seed(uid)
+        (TEMP / 'marker.digest').write_text(verify(OLD), encoding='utf8')
+        write_settings(uid, check_updates=True)
     return code, uid
 
 
@@ -160,13 +167,26 @@ def prefs(**values):
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
+def write_settings(uid, check_updates):
+    write_fixture(uid, 'shared_prefs/settings.xml', prefs(
+        nickname='QA-Upgrade', connections=5, auto_core_update=False, check_app_update=check_updates,
+        show_tips=False, detect_clipboard=False))
+
+
 def seed(uid):
-    start()
-    wait(lambda: shell(f'if [ -s {DATA}/files/history.db ]; then echo yes; fi'), '首次初始化数据库', 120)
-    time.sleep(3)
-    stop()
     db = TEMP / 'seed.db'
-    db.write_bytes(read_fixture('files/history.db'))
+    if INSTALL_ONLY:
+        # An authentic schema with no pre-existing accounts. Never claim a login in this mode.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from app.history import History
+        History(str(db)).conn.close()
+        shell(f'mkdir -p {DATA}/files && chown {uid}:{uid} {DATA}/files && restorecon {DATA}/files')
+    else:
+        start()
+        wait(lambda: shell(f'if [ -s {DATA}/files/history.db ]; then echo yes; fi'), '首次初始化数据库', 120)
+        time.sleep(3)
+        stop()
+        db.write_bytes(read_fixture('files/history.db'))
     with sqlite3.connect(db) as con:
         con.execute('INSERT INTO downloads(vkey,title,platform,uploader,url,quality,filepath,size,ts,kind) '
                     'VALUES(?,?,?,?,?,?,?,?,?,?)', ('qa:retained', RECORD, 'B站', 'QA',
@@ -174,8 +194,9 @@ def seed(uid):
     con.close()
     write_fixture(uid, 'files/history.db', db.read_bytes())
     # 走旧登录文件的真实加密迁移逻辑。保留域名和测试标记均不对应任何账号。
-    write_fixture(uid, 'files/cookies/qa.invalid.txt',
-                  b'# Netscape HTTP Cookie File\n.qa.invalid\tTRUE\t/\tTRUE\t2051222400\tqa_theme\tday\n')
+    if not INSTALL_ONLY:
+        write_fixture(uid, 'files/cookies/qa.invalid.txt',
+                      b'# Netscape HTTP Cookie File\n.qa.invalid\tTRUE\t/\tTRUE\t2051222400\tqa_theme\tday\n')
     batches = [dict(id=312, provider='quark', title=TASK, url='https://example.invalid/qa',
                     saveDir='/sdcard/Download/WanxiangDownloader', taskIds=['qa-test-task'],
                     state='done', ts=int(time.time() * 1000))]
@@ -188,9 +209,7 @@ def seed(uid):
     write_fixture(uid, 'files/pan/tasks.json', json.dumps({'tasks': tasks}).encode())
     shell(f'mkdir -p {DATA}/shared_prefs && chown {uid}:{uid} {DATA}/shared_prefs && restorecon {DATA}/shared_prefs')
     write_fixture(uid, 'shared_prefs/pan.xml', prefs(batches=json.dumps(batches)))
-    write_fixture(uid, 'shared_prefs/settings.xml', prefs(
-        nickname='QA-Upgrade', connections=5, auto_core_update=False, check_app_update=False,
-        show_tips=False, detect_clipboard=False))
+    write_settings(uid, check_updates=False)
 
 
 def verify(version):
@@ -203,6 +222,12 @@ def verify(version):
     shell('input tap 1000 135')
     locate(TASK)
     locate(PAUSED)
+    if SIMULATED:
+        locate('已暂停')
+        locate('已完成')
+        report(f'{version} 独立 x86_64 网盘引擎已恢复已完成和暂停的任务状态')
+    elif 'libpanengine.so' in shell('logcat -d -b crash -t 200'):
+        report(f'{version} 模拟器 ARM 转译层报告网盘子进程异常，仅确认任务列表及落盘进度，未验证引擎实际续传')
     snapshot(version + '-task')
     shell('input keyevent BACK')
     start()
@@ -235,6 +260,31 @@ def verify(version):
     return digest
 
 
+def check_footprint():
+    """Before any code from the newer APK has had the chance to rewrite these files."""
+    result = {}
+    for name in ('files/history.db', 'shared_prefs/pan.xml', 'shared_prefs/settings.xml', 'files/pan/tasks.json'):
+        raw = read_fixture(name)
+        require(raw, f'{name} 为空')
+        result[name] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def observe_launch(version):
+    shell('logcat -b crash -c')
+    shell('am start -W -n ' + ACTIVITY)
+    time.sleep(12)
+    foreground = any(n.get('package') == PACKAGE for n in nodes())
+    snapshot(version + '-launch')
+    crash = shell('logcat -d -b crash -t 250')
+    app_failure = ('>>> ' + PACKAGE + ' <<<' in crash or 'Process: ' + PACKAGE in crash)
+    engine_failure = 'libpanengine.so' in crash
+    report(f'{version} 启动后前台窗口属于本应用 {foreground}，主进程异常 {app_failure}，网盘子进程异常 {engine_failure}')
+    if app_failure or engine_failure:
+        print(crash[-6000:])
+    stop()
+
+
 def exercise():
     require(shell('getprop ro.kernel.qemu') == '1' or shell('getprop ro.boot.qemu') == '1', '禁止使用实机')
     require(adb('emu', 'avd', 'name').splitlines()[0].strip() == 'wx_qa', '只允许本任务的 AVD')
@@ -252,8 +302,24 @@ def exercise():
         if SIMULATED:
             import installer_probe
             installer_probe.scenario()
+            if STATE_FIXTURES:
+                require(verify(NEW) == (TEMP / 'marker.digest').read_text(encoding='utf8'),
+                        '系统安装器更新后独立包加密状态发生变化')
+                report('QA 应用经系统安装器更新后，登录域名仍可解密，持久化数据逐项一致')
             return
         code, uid = install(OLD)
+        if INSTALL_ONLY:
+            report('独立正式包安装验证。启动仅记录现象，未验证登录解密、媒体播放与下载续传')
+            observe_launch(OLD)
+            seed(uid)
+            saved = check_footprint()
+            if NEW:
+                code2, uid2 = install(NEW, replace=True)
+                require(uid2 == uid and code2 > code, '覆盖安装 UID 或版本号错误')
+                require(check_footprint() == saved, '正式包更新后私有数据发生变化')
+                report('系统完成原包覆盖，UID 及历史库、两项设置与网盘任务文件 SHA256 完全一致')
+                observe_launch(NEW)
+            return
         seed(uid)
         marker = verify(OLD)
         if NEW:
@@ -280,6 +346,7 @@ if __name__ == '__main__':
             '仅限一次性 GitHub 托管 runner')
     for value in ([OLD, NEW] if NEW else [OLD]):
         require(re.fullmatch(r'\d+\.\d+\.\d+', value), '非法版本号')
+    require(not (SIMULATED and INSTALL_ONLY), '正式包安装验证不能使用模拟包')
     TEMP.mkdir(parents=True, exist_ok=True)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:] == ['fetch']:
