@@ -16,7 +16,7 @@ on:
       api:
         description: '模拟器镜像。正式 ARM64 包需 Android native bridge，独立 QA 包以 x86_64 编译'
         type: choice
-        options: ['34', '35', '33', '30']
+        options: ['34', '35', '36', '33', '30']
         default: '34'
       simulated:
         description: '另行构建独立 QA 包，验证应用内取消、校验失败和系统确认更新（需填写新版本）'
