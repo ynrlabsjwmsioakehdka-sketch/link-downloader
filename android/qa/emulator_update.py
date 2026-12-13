@@ -15,6 +15,9 @@ import time
 import xml.etree.ElementTree as ET
 
 PACKAGE = 'io.github.ynrlabsjwmsioakehdka.wanxiang'
+SIMULATED = os.getenv('SIMULATED') == 'true'
+if SIMULATED:
+    PACKAGE += '.upgradeprobe'
 ACTIVITY = PACKAGE + '/com.videodl.app.MainActivity'
 DATA = '/data/user/0/' + PACKAGE
 PIN = '75dc0d29cbacc3a4a76f6fe88c0f77046a8d2e8d6b78fa9f3f129ee4912545df'
@@ -231,6 +234,10 @@ def exercise():
     for name in ('window_animation_scale', 'transition_animation_scale', 'animator_duration_scale'):
         shell('settings put global ' + name + ' 0')
     try:
+        if SIMULATED:
+            import installer_probe
+            installer_probe.scenario()
+            return
         code, uid = install(OLD)
         seed(uid)
         marker = verify(OLD)

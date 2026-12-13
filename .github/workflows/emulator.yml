@@ -13,6 +13,11 @@ on:
         type: string
         default: ''
         required: false
+      simulated:
+        description: '另行构建独立 QA 包，验证应用内取消、校验失败和系统确认更新（需填写新版本）'
+        type: boolean
+        required: false
+        default: false
       candidate_run:
         description: '可选，同仓库已通过签名的工作流编号，不填则下载公开 Release'
         type: string
@@ -25,14 +30,15 @@ permissions:
 
 jobs:
   update:
-    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader' && github.ref == 'refs/heads/main'
+    if: github.repository == 'ynrlabsjwmsioakehdka-sketch/link-downloader' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qa-upgrade-2121')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       BASELINE: ${{ inputs.baseline }}
       TARGET: ${{ inputs.target }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       ANDROID_SERIAL: emulator-5554
+      SIMULATED: ${{ inputs.simulated }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,10 +56,35 @@ jobs:
           sudo chmod g+rw /dev/kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$tools/sdkmanager" "emulator" "platform-tools" "build-tools;36.0.0" "system-images;android-33;google_apis;x86_64"
-          echo no | "$tools/avdmanager" create avd -n wx_qa -k "system-images;android-33;google_apis;x86_64" -d pixel_4
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd -n wx_qa -k "system-images;android-33;google_apis;x86_64" -d pixel_4 -p "$ANDROID_AVD_HOME/wx_qa.avd"
+          test -s "$ANDROID_AVD_HOME/wx_qa.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/wx_qa.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/wx_qa.avd\ntarget=android-33\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/wx_qa.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx wx_qa
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: inputs.simulated
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: inputs.simulated
+        with:
+          go-version-file: pan/go.mod
+          cache: false
+      - name: 在独立副本编译测试包，不接入签名 Secrets
+        if: inputs.simulated
+        env:
+          WANXIANG_NDK_VERSION: '27.2.12479018'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;27.2.12479018"
+          python3 -u android/qa/installer_probe.py
       - name: 下载并校验 SHA256 与正式证书指纹
+        if: ${{ !inputs.simulated }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 android/qa/emulator_update.py fetch
@@ -61,7 +92,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$ANDROID_HOME/emulator/emulator" @wx_qa -port 5554 -accel on -gpu swiftshader_indirect \
+          "$ANDROID_HOME/emulator/emulator" @wx_qa -port 5554 -accel on -gpu swiftshader \
             -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -cores 2 -memory 3072 \
             > "$RUNNER_TEMP/avd.log" 2>&1 &
           avd=$!
