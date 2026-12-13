@@ -116,9 +116,31 @@ def click(value):
 
 
 def start():
+    def home():
+        return any(n.get('package') == PACKAGE and ('粘贴' in n.get('text', '') or
+                   'EditText' in n.get('class', '')) for n in nodes())
+
+    # PackageManager reports the new version before the installation UI finishes.
+    # Wait for the actual result screen so that it cannot cover a premature launch.
+    if SIMULATED and 'versionName=' + NEW in shell('dumpsys package ' + PACKAGE):
+        def install_result():
+            view = nodes()
+            if any(n.get('package') == PACKAGE for n in view):
+                return 'app'
+            return next((n.attrib for n in view if n.get('package', '').endswith('packageinstaller')
+                        and n.get('enabled') == 'true' and n.get('text', '').lower() in ('open', '打开')), None)
+
+        if 'packageinstaller' in shell('dumpsys window | grep mCurrentFocus'):
+            button = wait(install_result, '未看到安装器完成页', 60)
+            if button != 'app':
+                snapshot('probe-installed')
+                x, y, right, bottom = map(int, re.findall(r'\d+', button['bounds']))
+                shell(f'input tap {(x + right) // 2} {(y + bottom) // 2}')
+                report('已在系统安装完成页点按打开')
+                wait(home, '安装后首次进入应用', 90)
+                return
     shell('am start -W -n ' + ACTIVITY)
-    wait(lambda: any(n.get('package') == PACKAGE and ('粘贴' in n.get('text', '') or
-                     'EditText' in n.get('class', '')) for n in nodes()), '应用首页', 90)
+    wait(home, '应用首页', 90)
 
 
 def stop():
