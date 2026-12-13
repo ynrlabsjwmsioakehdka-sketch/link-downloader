@@ -126,6 +126,9 @@ def stop():
 def install(version, replace=False):
     result = adb('install', *(['-r'] if replace else []), str(asset(version)), timeout=240)
     require('Success' in result, result)
+    # 只给本次空白 AVD 的测试包授予普通通知权限。安装来源权限留给系统界面实测。
+    if int(shell('getprop ro.build.version.sdk')) >= 33:
+        shell('pm grant ' + PACKAGE + ' android.permission.POST_NOTIFICATIONS')
     dump = shell('dumpsys package ' + PACKAGE)
     require('versionName=' + version in dump, '安装版本不正确')
     code = int(re.search(r'versionCode=(\d+)', dump)[1])
