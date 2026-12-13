@@ -136,6 +136,16 @@ class _Request(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        # On Windows a close with unread bytes can reset even an already written
+        # preflight or error response. Discard one bounded, unparsed body only.
+        sizes = self.headers.get_all('Content-Length', [])
+        if (not getattr(self, '_read_payload', False) and len(sizes) == 1
+                and re.fullmatch('[0-9]{1,4}', sizes[0]) and 0 < int(sizes[0]) <= MAX_BYTES * 2):
+            try:
+                self.connection.settimeout(0.05)
+                self.rfile.read1(int(sizes[0]))
+            except OSError:
+                pass
 
     def do_OPTIONS(self):
         ok = (self._origin_ok() and self.path in _PATHS and
@@ -162,6 +172,7 @@ class _Request(BaseHTTPRequestHandler):
         if len(sizes) != 1 or not re.fullmatch('[0-9]{1,4}', sizes[0]) or not 0 < int(sizes[0]) <= MAX_BYTES:
             return self._reply(413)
         try:
+            self._read_payload = True
             body = self.rfile.read(int(sizes[0]))
             if len(body) != int(sizes[0]):
                 return self._reply(400)

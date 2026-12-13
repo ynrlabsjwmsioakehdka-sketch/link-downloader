@@ -25,10 +25,6 @@ import java.util.concurrent.atomic.AtomicLong
 /** 解析内核（yt-dlp）：version 正在用的版本；downloaded 已下载的新版本（重启 App 后生效）；active 这次用的是在线更新的版本 */
 data class CoreInfo(val version: String, val bundled: String, val downloaded: String, val active: Boolean)
 
-/** GitHub 上的新版本。[sections]：分好组的更新内容（新功能 / 改进 / 修复，标题为空 = 没分组的普通列表） */
-data class AppRelease(val version: String, val page: String, val download: String, val notes: String,
-                      val sections: List<Pair<String, List<String>>> = emptyList(), val published: String = "", val size: Long = 0)
-
 data class QualityOpt(val label: String, val tag: String, val kind: String, val size: Long, val res: Int, val streams: Int)
 data class HistoryHit(val quality: String, val uri: String, val ts: Double)
 data class CollectionInfo(val kind: String, val title: String, val current: Int, val count: Int)
@@ -49,7 +45,7 @@ data class Section(val id: Long, val name: String, val icon: String, val builtin
 /** 正在新建（section = null）或编辑的分区；moveIn / moveParse：新建后把这条记录移进去 */
 data class SectionEdit(val section: Section?, val moveIn: HistoryRecord?, val kind: String = "video", val moveParse: ParseRecord? = null)
 
-/** 解析记录（历史记录页、网盘分区）：解析过的视频或网盘分享，点一下重新解析。kind：video / pan */
+/** 解析记录（历史记录页、网盘分区）：素材优先打开本地下载，网盘分享仍然重新解析。kind：video / pan */
 data class ParseRecord(val id: Long, val kind: String, val title: String, val origTitle: String, val platform: String,
                        val url: String, val info: String, val ts: Double, val sectionId: Long)
 
@@ -469,8 +465,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ 软件新版本（GitHub 发布页）
 
+    // 安装时系统会停止进程。内存中的下载队列和还在解析的批量任务不能中断。
+    val installer by lazy {
+        AppInstaller(getApplication(), viewModelScope) {
+            ready && canRestart && !CloudKeepAlive.active && !coreBusy && commentJob?.running != true &&
+                items.none { it.state == "parsing" }
+        }
+    }
+
+    fun restoreUpdatePermission(saved: android.os.Bundle?) {
+        if (showAppUpdate || saved == null) return
+        appRelease = installer.restorePermission(saved) ?: return
+        showAppUpdate = true
+    }
+
     fun checkApp(manual: Boolean = true) {
-        if (appCheckBusy) return
+        if (appCheckBusy || showAppUpdate || (!manual && appRelease != null)) return
         appCheckBusy = true
         if (manual) appCheckStatus = "正在检查…"
         viewModelScope.launch(Dispatchers.IO) {
@@ -492,7 +502,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }.orEmpty()
                         appRelease = AppRelease(v, r.optString("page"), r.optString("download"), r.optString("notes"),
-                            secs, r.optString("published"), r.optLong("size"))
+                            secs, r.optString("published"), r.optLong("size"),
+                            r.optString("tag"), r.optString("name"), r.optString("digest"))
                         appCheckStatus = "有新版本 $v"
                         // 启动时查到的不直接弹窗：首页顶部出现一条小提示，点开才显示更新窗口；手动检查的直接打开
                         if (manual) showAppUpdate = true
@@ -1289,6 +1300,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun viewSaved(item: VideoItem, uri: String, quality: String) {
         viewer = HistoryRecord(-1, item.title, item.platform, quality, uri, 0, 0.0, item.url, true,
             uploader = item.uploader, caption = item.caption)
+    }
+
+    /** Do not query MediaStore on the Compose thread or trust title, URL, or the first history page. */
+    internal suspend fun savedForParse(record: ParseRecord): HistoryRecord? {
+        if (record.kind != "video") return null
+        awaitReady()
+        return withContext(Dispatchers.IO) {
+            parseRecords(PyBridge.savedForParse(record.id), check = false)
+                .firstOrNull { uriExists(it.uri) }
+        }
     }
 
     fun viewTask(task: DownloadTask) {

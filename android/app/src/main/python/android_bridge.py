@@ -1015,6 +1015,11 @@ def library_item(uri):
     return json.dumps(by_uri(_history, str(uri)), ensure_ascii=False)
 
 
+def saved_for_parse(parse_id):
+    from app.library_query import by_parse
+    return json.dumps(by_parse(_history, parse_id), ensure_ascii=False)
+
+
 def library_list(search='', section=-1):
     """兼容旧版桥调用，仅返回一页带文案的记录。"""
     sec = None if int(section) < 0 else int(section)
@@ -1471,6 +1476,20 @@ def app_check(current):
     except Exception as e:  # noqa: BLE001
         return json.dumps({'ok': False, 'error': _net_error(e)})
     return json.dumps({'ok': True, **(rel or {'version': ''})})
+
+
+def prepare_app_update(release_json, folder, callback):
+    """复用桌面版校验流程，交由 Android 检查签名并弹出系统确认。"""
+    from app import app_update
+    try:
+        path = app_update.download_installer(
+            json.loads(release_json), folder, lambda p: callback.progress(int(p * 100)),
+            callback.cancelled, timeout=30, platform='android')
+        return json.dumps({'ok': True, 'path': path})
+    except InterruptedError:
+        return json.dumps({'ok': False, 'error': '已取消'})
+    except Exception as exc:
+        return json.dumps({'ok': False, 'error': _net_error(exc)})
 
 
 def comments_fetch(url, opts_json, out_root, callback, yt_key=''):

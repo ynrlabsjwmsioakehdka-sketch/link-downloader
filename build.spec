@@ -15,6 +15,7 @@ from app import APP_VERSION
 with open('build/product-version.txt', 'w', encoding='utf-8') as _f:
     _f.write(APP_VERSION)
 datas.append(('build/product-version.txt', '.'))
+datas.append(('app/portable_update.ps1', 'app'))
 with open('build/ytdlp_version.txt', 'w', encoding='utf-8') as _f:
     _f.write(_ytv.__version__)
 datas.append(('build/ytdlp_version.txt', '.'))

@@ -64,6 +64,7 @@ object PyBridge {
         JSONArray(module.callAttr("history_list", search, section, limit, offset).toString())
     fun libraryPage(search: String, platform: String, type: String, offset: Int): JSONObject =
         JSONObject(module.callAttr("library_page", search, platform, type, offset).toString())
+    fun savedForParse(id: Long): JSONArray = JSONArray(module.callAttr("saved_for_parse", id).toString())
     fun libraryItem(uri: String): JSONArray = JSONArray(module.callAttr("library_item", uri).toString())
     fun trimCache(keys: Set<String>) { module.callAttr("trim_cache", JSONArray(keys).toString()) }
     fun historyDelete(id: Long) { module.callAttr("history_delete", id) }
@@ -120,6 +121,9 @@ object PyBridge {
     fun coreLatest(channel: String): JSONObject = JSONObject(module.callAttr("core_latest", channel).toString())
     fun coreReset(): JSONObject = JSONObject(module.callAttr("core_reset").toString())
     fun appCheck(current: String): JSONObject = JSONObject(module.callAttr("app_check", current).toString())
+
+    fun prepareAppUpdate(release: String, folder: String, observer: UpdateObserver) =
+        JSONObject(module.callAttr("prepare_app_update", release, folder, observer).toString())
 
     fun setCodecPref(pref: String) { module.callAttr("set_codec_pref", pref) }
     fun setShowHdr(on: Boolean) { module.callAttr("set_show_hdr", on) }

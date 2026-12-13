@@ -11,7 +11,7 @@ try {
     $src = 'android/app/src/main/java/com/videodl/app'
     New-Item -ItemType Directory -Force -Path 'android/build/qa' | Out-Null
     $jar = 'android/build/qa/android-contract.jar'
-    & java -Xmx384m -cp "$lib\*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$stdlib" -d "$jar" "$src/WorkIdentity.kt" "$src/ProgressGate.kt" android/qa/ContractCheck.kt
+    & java -Xmx384m -cp "$lib\*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$stdlib" -d "$jar" "$src/WorkIdentity.kt" "$src/ProgressGate.kt" "$src/UpdatePackage.kt" android/qa/UpdateCheck.kt android/qa/ContractCheck.kt
     if ($LASTEXITCODE) { throw "Failed to compile JVM checks" }
     & java -cp "$jar;$stdlib" com.videodl.app.ContractCheckKt
     if ($LASTEXITCODE) { throw "Failed JVM checks" }

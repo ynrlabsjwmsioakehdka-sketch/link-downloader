@@ -167,6 +167,47 @@ class DownloadInstaller(unittest.TestCase):
     def rel(self, digest):
         return dict(app_update.parse_release(release(), 'windows'), digest=digest, size=len(self.payload))
 
+    def phone(self):
+        data = release(digest='sha256:' + hashlib.sha256(self.payload).hexdigest())
+        name = app_update.PRODUCT + '-9.9.9-android.apk'
+        data['assets'][2].update(name=name, size=len(self.payload),
+            browser_download_url=f'{app_update.GITHUB_URL}/releases/download/v9.9.9/{name}')
+        return app_update.parse_release(data, 'android')
+
+    def test_phone_explicit_platform_digest_and_reuse(self):
+        rel = self.phone()
+        self.assertFalse(app_update.valid_installer(rel))
+        self.assertTrue(app_update.valid_installer(rel, 'android'))
+        with tempfile.TemporaryDirectory() as folder:
+            path = app_update.download_installer(rel, folder, platform='android')
+            self.assertEqual(os.path.basename(path), rel['name'])
+            with patch.object(app_update, '_opener', side_effect=AssertionError):
+                self.assertEqual(path, app_update.download_installer(rel, folder, platform='android'))
+
+    def test_phone_rejects_wrong_package_or_missing_size(self):
+        rel = self.phone()
+        self.assertFalse(app_update.valid_installer(self.rel('a' * 64), 'android'))
+        for override in (dict(name='other.apk'), dict(tag='v9.9.8'), dict(download=self.url),
+                         dict(size=0), dict(size=2**32), dict(digest=''), dict(version='0.0.1')):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as folder:
+                with patch.object(app_update, '_opener', side_effect=AssertionError):
+                    with self.assertRaises(RuntimeError):
+                        app_update.download_installer(dict(rel, **override), folder, platform='android')
+                self.assertEqual(os.listdir(folder), [])
+
+    def test_phone_rejects_incorrect_size_hash_and_cancellation(self):
+        rel = self.phone()
+        for override in (dict(size=rel['size'] - 1), dict(size=rel['size'] + 1), dict(digest='0' * 64)):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaises(RuntimeError):
+                    app_update.download_installer(dict(rel, **override), folder, platform='android')
+                self.assertEqual(os.listdir(folder), [])
+        with tempfile.TemporaryDirectory() as folder:
+            seen = []
+            with self.assertRaises(InterruptedError):
+                app_update.download_installer(rel, folder, seen.append, lambda: bool(seen), platform='android')
+            self.assertEqual(os.listdir(folder), [])
+
     def test_foreign_url_refuses(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(RuntimeError):
@@ -217,6 +258,43 @@ class DownloadInstaller(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 app_update.download_installer(self.rel(hashlib.sha256(self.payload).hexdigest()), d, cancelled=lambda: True)
             self.assertEqual(os.listdir(d), [])
+
+    def test_portable_requires_zip_from_same_release(self):
+        rel = app_update.parse_release(release(), 'windows', portable=True)
+        rel.update(digest=hashlib.sha256(self.payload).hexdigest(), size=len(self.payload))
+        self.assertTrue(rel['name'].endswith('-windows.zip'))
+        self.assertFalse(app_update.valid_installer(rel))
+        self.assertTrue(app_update.valid_installer(rel, portable=True))
+        self.assertFalse(app_update.valid_installer(dict(rel, page=''), portable=True))
+        with tempfile.TemporaryDirectory() as folder:
+            path = app_update.download_installer(rel, folder, portable=True)
+            self.assertEqual(os.path.basename(path), rel['name'])
+            seen = []
+            with self.assertRaises(InterruptedError):
+                app_update.download_installer(rel, folder, seen.append, lambda: bool(seen), portable=True)
+            self.assertEqual(os.listdir(folder), [rel['name']])
+
+    def test_late_cancel_and_size(self):
+        rel = self.rel(hashlib.sha256(self.payload).hexdigest())
+        with tempfile.TemporaryDirectory() as folder:
+            seen = []
+            with self.assertRaises(InterruptedError):
+                app_update.download_installer(rel, folder, seen.append, lambda: bool(seen))
+            self.assertEqual(os.listdir(folder), [])
+            for size in (0, -1, len(self.payload) - 1, len(self.payload) + 1, 2**32):
+                with self.assertRaises(RuntimeError):
+                    app_update.download_installer(dict(rel, size=size), folder)
+                self.assertEqual(os.listdir(folder), [])
+
+    def test_redirect_only_to_github_asset_hosts(self):
+        req = app_update.urllib.request.Request(self.rel('a' * 64)['download'])
+        handler = app_update._ReleaseRedirect()
+        for url in ('http://github.com/file', 'https://example.invalid/file',
+                    'https://release-assets.githubusercontent.com.example.invalid/file'):
+            with self.assertRaises(RuntimeError):
+                handler.redirect_request(req, None, 302, '', {}, url)
+        asset = 'https://release-assets.githubusercontent.com/file'
+        self.assertEqual(handler.redirect_request(req, None, 302, '', {}, asset).full_url, asset)
 
     def test_only_setup_exe(self):
         with tempfile.TemporaryDirectory() as d:

@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.withResumed
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -77,6 +78,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vm.restoreUpdatePermission(savedInstanceState)
         if (savedInstanceState == null) handleShare(intent)
         // 安卓 13+ 需要用户允许，才能在通知栏显示下载进度
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -86,6 +88,11 @@ class MainActivity : ComponentActivity() {
         setContent { App(vm, this) }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        vm.installer.savePermission(outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) releaseCovers()
@@ -93,6 +100,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        vm.installer.permissionReturned()
         vm.refreshBattery()       // 从系统设置回来后更新「后台不限速」状态
         vm.refreshGreeting()
         vm.refreshBiliIfOffline()
@@ -247,7 +255,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         vm.duplicate?.let { (item, hit) -> DuplicateDialog(item, hit, vm) }
         vm.coverItem?.let { CoverDialog(it, vm) }
         if (vm.askBattery) BatteryDialog(vm)
-        if (vm.showAppUpdate) AppUpdateDialog(vm)
+        if (vm.showAppUpdate) AppUpdateDialog(vm, activity)
         if (vm.showCookieHelp) CookieHelpDialog(vm)
         if (vm.showCookieManager) CookieManagerDialog(vm)
         vm.diagText?.let { VdAlert("弹幕版详情", it, "知道了", onConfirm = { vm.diagText = null }, onDismiss = { vm.diagText = null }) }
@@ -718,7 +726,7 @@ private fun BackgroundRows(vm: MainViewModel) {
 
 // ================================================================ 视频卡片
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun VideoCard(item: VideoItem, vm: MainViewModel) {
     val ctx = LocalContext.current
@@ -731,7 +739,12 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
         Row {
             Box(Modifier.size(width = 124.dp, height = 70.dp).clip(RoundedCornerShape(10.dp)).background(P.subtle)
                 .border(1.dp, P.border, RoundedCornerShape(10.dp))
-                .clickable(enabled = item.state == "ok" && item.thumbnail.isNotEmpty()) { vm.coverItem = item },
+                .combinedClickable(
+                    enabled = saved != null || (item.state == "ok" && item.thumbnail.isNotEmpty()),
+                    onClick = { if (saved != null) viewLatest() else vm.coverItem = item },
+                    onLongClick = if (item.thumbnail.isNotEmpty()) ({ vm.coverItem = item }) else null,
+                    onLongClickLabel = "预览封面",
+                ),
                 contentAlignment = Alignment.Center) {
                 when {
                     item.thumbnail.isNotEmpty() -> AsyncImage(item.thumbnail, null, contentScale = ContentScale.Crop,
@@ -1061,6 +1074,7 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, hint: String
 
 @Composable
 private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Unit) {
+    val openParse = rememberOpenParse(vm, goHome)
     var confirmClear by remember { mutableStateOf(false) }
     val section = vm.sections.firstOrNull { it.id == vm.historySection }
     val downloads = vm.historyMode == "downloads"
@@ -1105,7 +1119,8 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
                     section?.kind == "video" -> "这个分区有 ${section.count} 个已下载素材" + if (section.builtin) "（${section.name} 的素材下载后自动归入）" else ""
                     section != null -> "这个分区有 ${section.count} 个网盘分享，点一下重新解析" + if (section.builtin) "（解析过的${section.name}分享自动放进来）" else ""
                     downloads -> "本页 ${vm.history.size} 个已下载素材"
-                    else -> "本页 ${vm.parses.size} 条${mapOf("video" to "素材", "pan" to "网盘分享")[kind] ?: ""}解析记录，点一下重新解析"
+                    else -> "本页 ${vm.parses.size} 条${mapOf("video" to "素材", "pan" to "网盘分享")[kind] ?: ""}解析记录" +
+                        if (kind == "pan") "，点一下重新解析" else "，优先查看已下载素材"
                 }, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp))
             }
             if (downloads) {
@@ -1118,9 +1133,9 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
             } else {
                 if (vm.parses.isEmpty()) item {
                     EmptyState(if (vm.historySearch.isNotEmpty()) "没有找到记录" else "还没有解析记录",
-                        if (vm.historySearch.isNotEmpty()) "换个关键词试试" else "解析过的视频和网盘分享会记录在这里，点一下就能重新解析")
+                        if (vm.historySearch.isNotEmpty()) "换个关键词试试" else "有本地文件时直接打开，长按可以重新解析")
                 }
-                items(vm.parses, key = { "q${it.id}" }) { r -> ParseRow(r, vm, goHome) }
+                items(vm.parses, key = { "q${it.id}" }) { r -> ParseRow(r, vm, goHome, openParse) }
             }
         }
     }
@@ -1130,12 +1145,38 @@ private fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Uni
         confirm = "清空", danger = true, onConfirm = { confirmClear = false; vm.clearHistory() }, onDismiss = { confirmClear = false })
 }
 
-/** 一条解析记录：点一下重新解析，长按出菜单（重命名、移至分区……） */
+/** One lookup per screen. A newer tap or leaving the screen cancels a pending offline lookup. */
+@Composable
+private fun rememberOpenParse(vm: MainViewModel, goHome: () -> Unit): (ParseRecord) -> Unit {
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    return { record ->
+        pending?.cancel()
+        pending = scope.launch {
+            val saved = try {
+                vm.savedForParse(record)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                vm.toast("读取下载记录失败，可长按选择重新解析")
+                return@launch
+            }
+            if (vm.viewer != null) return@launch
+            if (saved != null) vm.viewer = saved
+            else {
+                vm.reparse(record.url)
+                goHome()
+            }
+        }
+    }
+}
+
+/** 优先查看本地下载，长按保留重新解析和管理入口。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ParseRow(r: ParseRecord, vm: MainViewModel, goHome: () -> Unit) {
+private fun ParseRow(r: ParseRecord, vm: MainViewModel, goHome: () -> Unit, openParse: (ParseRecord) -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().combinedClickable(onClick = { vm.reparse(r.url); goHome() }, onLongClick = { menu = true })
+    Row(Modifier.fillMaxWidth().combinedClickable(onClick = { openParse(r) }, onLongClick = { menu = true })
         .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(r.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp, color = P.text)
@@ -1218,6 +1259,7 @@ private fun HistoryRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchScreen(vm: MainViewModel, back: () -> Unit, onSection: (Long) -> Unit, goHome: () -> Unit) {
+    val openParse = rememberOpenParse(vm, goHome)
     val ctx = LocalContext.current
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -1246,9 +1288,10 @@ private fun SearchScreen(vm: MainViewModel, back: () -> Unit, onSection: (Long) 
                 val sec = vm.sections.firstOrNull { it.id == r.sectionId }
                 Box {
                     SearchItem(if (sec != null) LineIcons.named(sec.icon) else if (r.kind == "pan") LineIcons.Folder else LineIcons.Film, r.title,
-                        listOf(if (r.kind == "pan") "网盘分享" else r.platform, r.info, fmtAgo(r.ts), "点击重新解析")
+                        listOf(if (r.kind == "pan") "网盘分享" else r.platform, r.info, fmtAgo(r.ts),
+                            if (r.kind == "pan") "点击重新解析" else "优先查看本地下载")
                             .filter { it.isNotEmpty() }.joinToString(" · "),
-                        onClick = { vm.reparse(r.url); goHome() }, onLongClick = { menu = true })
+                        onClick = { openParse(r) }, onLongClick = { menu = true })
                     ParseMenu(r, vm, menu, { menu = false }, goHome)
                 }
             }
@@ -1852,13 +1895,24 @@ private fun fmtPublished(iso: String): String = runCatching {
 /**
  * 更新窗口（和电脑版同一个结构）：顶部星芒 + 「WanxiangDownloader x.y.z」+ 一行灰色小字（当前版本 · 发布日期 · 安装包大小）；
  * 中间是按「新功能 / 改进 / 修复」分组的更新内容，内容多时在窗口里滚动，不截断；
- * 底部「下载」「以后再说」「跳过此版本」和「在 GitHub 查看完整说明」。
+ * 底部显示更新进度。只有用户点「下载并安装」后才会下载并交给系统确认。
  */
 @Composable
-private fun AppUpdateDialog(vm: MainViewModel) {
-    val ctx = LocalContext.current
+private fun AppUpdateDialog(vm: MainViewModel, activity: ComponentActivity) {
     val rel = vm.appRelease ?: return
-    Dialog(onDismissRequest = { vm.showAppUpdate = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val installer = vm.installer
+    val official = rel.officialApk(BuildConfig.GITHUB_URL)
+    val direct = !BuildConfig.DEBUG && official
+    fun dismiss() {
+        installer.cancel()
+        vm.showAppUpdate = false
+    }
+    LaunchedEffect(installer.ready, vm.ready, rel) {
+        if (direct && vm.ready && installer.ready != null) activity.lifecycle.withResumed {
+            if (vm.showAppUpdate) installer.requestInstall(activity, rel)
+        }
+    }
+    Dialog(onDismissRequest = { dismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(shape = RoundedCornerShape(24.dp), color = P.surface, border = BorderStroke(1.dp, P.border),
             modifier = Modifier.padding(horizontal = 22.dp).fillMaxWidth()) {
             Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 12.dp)) {
@@ -1887,18 +1941,35 @@ private fun AppUpdateDialog(vm: MainViewModel) {
                             }
                         }
                     }
-                    Text("在 GitHub 查看完整说明", fontSize = 13.sp, color = P.accent,
-                        modifier = Modifier.padding(top = 12.dp).clickable { openWeb(ctx, rel.page) })
+                    if (official && !installer.busy) Text("在 GitHub 查看完整说明", fontSize = 13.sp, color = P.accent,
+                        modifier = Modifier.padding(top = 12.dp).clickable { openWeb(activity, rel.page) })
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(P.border))
-                Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { vm.skipAppVersion() }) { Text("跳过此版本", color = P.text3, fontSize = 13.sp) }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { vm.showAppUpdate = false }) { Text("以后再说", color = P.text2) }
-                    Spacer(Modifier.width(4.dp))
-                    PrimaryButton("下载", icon = LineIcons.Download) {
-                        vm.showAppUpdate = false
-                        openWeb(ctx, rel.download.ifEmpty { rel.page })       // 用浏览器下载安装包，不另外申请「安装应用」权限
+                if (installer.busy) {
+                    LinearProgressIndicator(progress = { installer.percent / 100f },
+                        modifier = Modifier.fillMaxWidth(), color = P.accent, trackColor = P.border)
+                }
+                val hint = when {
+                    !official -> "缺少有效的正式安装包，无法更新。"
+                    BuildConfig.DEBUG -> "测试版无法覆盖安装正式版。"
+                    installer.busy -> "${installer.status}  ${installer.percent}%"
+                    installer.status.isNotEmpty() -> installer.status
+                    else -> "首次安装更新需在系统设置中允许此来源，返回后请确认安装。"
+                }
+                Text(hint, fontSize = 12.sp, color = P.text2, modifier = Modifier.padding(top = 8.dp))
+                if (installer.busy) {
+                    TextButton(onClick = { installer.cancel() }, modifier = Modifier.align(Alignment.End)) {
+                        Text("取消更新", color = P.text2)
+                    }
+                } else {
+                    if (direct) PrimaryButton("下载并安装", modifier = Modifier.padding(top = 12.dp).fillMaxWidth(),
+                        enabled = vm.ready && installer.ready == null) { installer.prepare(rel) }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { installer.cancel(); vm.skipAppVersion() }) {
+                            Text("跳过此版本", color = P.text3, fontSize = 13.sp)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { dismiss() }) { Text("稍后", color = P.text2) }
                     }
                 }
             }

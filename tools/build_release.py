@@ -42,6 +42,26 @@ def smoke_windows():
             print('Frozen playback passed', codec)
 
 
+def build_windows_engine():
+    """Keep WinGet MinGW's manifest in the link, even when its install path contains spaces."""
+    flags = '-s -w'
+    gcc = shutil.which('gcc')
+    with tempfile.TemporaryDirectory(prefix='wx-link-') as work:
+        if gcc and ' ' in gcc and not os.environ.get('CC'):
+            obj = Path(subprocess.check_output([gcc, '-print-file-name=default-manifest.o'], text=True).strip())
+            if obj.is_absolute() and obj.is_file() and ' ' in str(obj):
+                # GCC expands this particular file without quotes in its linker specs.
+                # A short -B prefix is scoped to the final link, leaving compiler caches intact.
+                import ctypes
+                short = ctypes.create_unicode_buffer(32768)
+                count = ctypes.windll.kernel32.GetShortPathNameW(work, short, len(short))
+                if 0 < count < len(short) and ' ' not in short.value and os.path.samefile(short.value, work):
+                    shutil.copyfile(obj, Path(work) / obj.name)
+                    flags += ' -extldflags=-B' + Path(short.value).as_posix() + '/'
+        run('go', 'build', '-tags', 'nowebtorrent,purego_utp', '-trimpath', '-ldflags', flags,
+            '-o', 'bin/pan-engine.exe', './cmd/pan-engine', cwd=ROOT / 'pan')
+
+
 def windows(verify_only):
     if sys.platform != 'win32':
         raise SystemExit('Windows 构建和实际播放检查要求 Windows x64')
@@ -56,8 +76,7 @@ def windows(verify_only):
         if not iscc:
             raise SystemExit('正式构建需要 Inno Setup 6')
         run(sys.executable, '-m', 'pip', 'check')
-        run('go', 'build', '-tags', 'nowebtorrent,purego_utp', '-trimpath', '-ldflags', '-s -w',
-            '-o', 'bin/pan-engine.exe', './cmd/pan-engine', cwd=ROOT / 'pan')
+        build_windows_engine()
         run(sys.executable, 'tools/prepare_ffmpeg.py')
         run(sys.executable, '-m', 'PyInstaller', 'build.spec', '--noconfirm', '--clean')
         if find_personal(folder):

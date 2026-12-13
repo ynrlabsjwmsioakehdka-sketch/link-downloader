@@ -19,7 +19,7 @@ android {
         manifestPlaceholders["appLabel"] = "万象下载器"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 24
+        versionCode = 25
         versionName = brandValue("APP_VERSION")
         buildConfigField("String", "GITHUB_URL", "\"https://github.com/" + brandValue("REPO") + "\"")
         ndk {

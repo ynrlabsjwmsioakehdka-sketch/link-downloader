@@ -1,6 +1,7 @@
 """Local, read-only material index. No HTML renderer, network requests or shell launch."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -66,6 +67,8 @@ class Material:
     items: list[Item] = field(default_factory=list)
     article: bool = False
     caption: str = ''
+    # Only a recognized local archive may export siblings of a selected HTML file.
+    members: tuple[Path, ...] = ()
 
 
 def _asset(root, url):
@@ -81,6 +84,42 @@ def _asset(root, url):
             return path
     except (RuntimeError, OSError, ValueError):
         return None
+
+
+def _archive_members(index):
+    """Recognize our archive even when opened via index.html, never copy its parent wholesale."""
+    if index.name.lower() != 'index.html':
+        return ()
+    root = index.parent
+    manifest = root / 'manifest.json'
+    try:
+        if (not manifest.is_file() or manifest.resolve() != manifest or manifest.stat().st_size > MAX_TEXT
+                or not (root / 'article.md').is_file()):
+            return ()
+        spec = json.loads(manifest.read_text('utf-8-sig'))
+    except (ValueError, OSError, RuntimeError):
+        return ()
+    if not isinstance(spec, dict) or spec.get('version') != 1 or not isinstance(spec.get('assets'), list):
+        return ()
+    members = {Path(index.name), Path('manifest.json'), Path('article.md')}
+    for asset in spec['assets']:
+        if not isinstance(asset, dict) or asset.get('type') not in ('image', 'audio', 'video'):
+            return ()
+        if asset.get('status') == 'failed':
+            continue
+        if not asset.get('path'):
+            return ()
+        for key in ('path', 'original', 'original_audio'):
+            name = asset.get(key)
+            if not name:
+                continue
+            if not isinstance(name, str) or not re.fullmatch(r'article-assets/(?:original/)?[^/:\\\x00]+', name):
+                return ()
+            path = Path(name)
+            if not path.suffix or '..' in path.parts:
+                return ()
+            members.add(path)
+    return tuple(sorted(members))
 
 
 def _article(path):
@@ -169,7 +208,8 @@ def catalog(source):
     index = path / 'index.html' if path.is_dir() else path
     if (index.suffix.lower() in ('.html', '.htm') and index.is_file() and not index.is_symlink()):
         doc = _article(index)
-        if not path.is_dir():
+        doc.members = _archive_members(index)
+        if not path.is_dir() and not doc.members:
             doc.source = path
         return doc
     result = Material(path)
@@ -243,7 +283,7 @@ def clip_args(source, dest, start, end, audio=False):
             '-i', str(source), '-t', f'{(end-start)/1000:.3f}', *codec, str(dest)]
 
 
-def export_copy(source, folder):
+def export_copy(source, folder, *, members=()):
     source, folder = Path(source).resolve(strict=True), Path(folder).resolve(strict=True)
     if folder.is_relative_to(source):
         raise ValueError('请选择素材目录以外的位置')
@@ -252,7 +292,17 @@ def export_copy(source, folder):
         raise FileExistsError('目标位置已有同名文件，请换一个目录')
     with tempfile.TemporaryDirectory(dir=folder, prefix='.wanxiang-') as temp:
         stage = Path(temp) / source.name
-        if source.is_dir():
+        if members:
+            stage.mkdir()
+            for name in members:
+                path = source / name
+                if (name.anchor or '..' in name.parts or not path.is_relative_to(source)
+                        or path.resolve(strict=True) != path or not path.is_file()):
+                    raise ValueError('归档成员位置无效，已中止导出')
+                dst = stage / name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dst)
+        elif source.is_dir():
             def ignore(parent, names):
                 return [n for n in names if (Path(parent)/n).is_symlink()
                         or getattr(Path(parent)/n, 'is_junction', lambda: False)()

@@ -292,7 +292,8 @@ class Viewer(ui.Overlay):
     def export_to(self, source):
         dest = QFileDialog.getExistingDirectory(self, '导出到新目录')
         if dest:
-            self.save(partial(export_copy, source, dest))
+            members = self.doc.members if source == self.doc.source else ()
+            self.save(partial(export_copy, source, dest, members=members))
 
     def save(self, work):
         if self.saving:

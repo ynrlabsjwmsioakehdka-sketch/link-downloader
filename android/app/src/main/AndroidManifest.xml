@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 仅由用户点「下载并安装」后，交给系统安装器确认覆盖安装。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 判断是不是 Wi-Fi：只在不按流量计费的网络下自动更新解析内核 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 后台下载：前台服务 + 通知栏进度 + 锁屏时保持 CPU 运行 -->
@@ -79,6 +81,16 @@
             android:authorities="${applicationId}.offline"
             android:exported="false"
             android:grantUriPermissions="false" />
+
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
 
         <service
             android:name=".DownloadService"

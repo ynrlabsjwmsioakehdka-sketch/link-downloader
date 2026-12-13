@@ -170,6 +170,73 @@ class Contract(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 cr.check_share_filter(tree.replace(old, new))
 
+    # AAPT --values resources output. Its "spec resource" line has no file path.
+    UPDATE_TREE = """    E: uses-permission (line=5)
+      A: android:name(0x01010003)="android.permission.REQUEST_INSTALL_PACKAGES"
+    E: application (line=38)
+      E: provider (line=110)
+        A: android:name(0x01010003)="com.videodl.app.UpdateFileProvider"
+        A: android:exported(0x01010010)=(type 0x12)0x0
+        A: android:authorities(0x01010018)="com.example.app.updates"
+        A: android:grantUriPermissions(0x0101001b)=(type 0x12)0xffffffff
+        E: meta-data (line=115)
+          A: android:name(0x01010003)="android.support.FILE_PROVIDER_PATHS"
+          A: android:resource(0x01010025)=@0x7f0e0001
+      E: service (line=120)
+        A: android:exported(0x01010010)=(type 0x12)0x0"""
+    UPDATE_TABLE = """      spec resource 0x7f0e0001 com.example.app:xml/update_paths: flags=0x00000000
+      config (default):
+        resource 0x7f0e0000 com.example.app:xml/data_extraction_rules: t=0x03 d=0x00000001 (s=0x0008 r=0x00)
+          (string8) "res/4j.xml"
+        resource 0x7f0e0001 com.example.app:xml/update_paths: t=0x03 d=0x00000002 (s=0x0008 r=0x00)
+          (string8) "res/_y.xml"
+"""
+    UPDATE_DIR = """  E: paths (line=2)
+    E: cache-path (line=3)
+      A: name="apk" (Raw: "apk")
+      A: path="app-updates/ready/" (Raw: "app-updates/ready/")
+"""
+
+    def test_android_provider_resolves_packaged_paths(self):
+        for member in ('res/_y.xml', 'res/xml/update_paths.xml'):
+            table = self.UPDATE_TABLE.replace('res/_y.xml', member)
+            with self.subTest(member=member):
+                self.assertEqual(cr._update_paths_member(self.UPDATE_TREE, 'com.example.app', table), member)
+        for old, new in [('REQUEST_INSTALL_PACKAGES', 'OTHER'), ('.updates', '.files'),
+                         ('0x0\n', '0xffffffff\n'), ('0xffffffff', '0x0'),
+                         ('@0x7f0e0001', '@0x7f0e0000'), ('FILE_PROVIDER_PATHS', 'OTHER')]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                cr._update_paths_member(self.UPDATE_TREE.replace(old, new), 'com.example.app', self.UPDATE_TABLE)
+        for table in (self.UPDATE_TABLE * 2, self.UPDATE_TABLE.replace('com.example.app', 'another.app'),
+                      self.UPDATE_TABLE.replace('res/_y.xml', '../other.xml')):
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                cr._update_paths_member(self.UPDATE_TREE, 'com.example.app', table)
+
+    def test_android_provider_shares_exact_directory_only(self):
+        cr._check_update_paths(self.UPDATE_DIR)
+        for path in (self.UPDATE_DIR.replace('cache-path', 'files-path'),
+                     self.UPDATE_DIR.replace('app-updates/ready/', 'app-updates/'),
+                     self.UPDATE_DIR.replace('app-updates/ready/', '.'),
+                     self.UPDATE_DIR + '    E: root-path (line=4)\n'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                cr._check_update_paths(path)
+
+    def test_android_provider_requires_xml_and_class_definition(self):
+        apk = self.root / 'provider.apk'
+        with ZipFile(apk, 'w') as archive:
+            archive.writestr('res/xml/update_paths.xml', b'not the packaged resource')
+            with patch.object(subprocess, 'check_output', return_value=self.UPDATE_TABLE.encode()):
+                with self.assertRaisesRegex(ValueError, '未打入 APK'):
+                    cr.check_update_provider(self.UPDATE_TREE, archive, 'com.example.app')
+            archive.writestr('res/_y.xml', b'packaged resource')
+            # A descriptor in a DEX with zero class_defs must not satisfy the provider check.
+            archive.writestr('classes.dex', b'dex\n035\0' + bytes(104) + b'Lcom/videodl/app/UpdateFileProvider;\0')
+            with patch.object(subprocess, 'check_output', side_effect=[
+                    self.UPDATE_TABLE.encode(), self.UPDATE_DIR.encode()]) as run:
+                with self.assertRaisesRegex(ValueError, 'UpdateFileProvider'):
+                    cr.check_update_provider(self.UPDATE_TREE, archive, 'com.example.app')
+                run.assert_called_with(['aapt', 'dump', 'xmltree', str(apk), 'res/_y.xml'])
+
     def test_signer_and_fingerprint(self):
         digest = 'a' * 64
         certs = f'Verified using v2 scheme (APK Signature Scheme v2): true\nSigner #1 certificate SHA-256 digest: {digest}\n'

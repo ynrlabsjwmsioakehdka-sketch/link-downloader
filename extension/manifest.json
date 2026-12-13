@@ -3,7 +3,7 @@
   "name": "万象下载器 · 发送作品",
   "short_name": "发送到万象",
   "description": "在支持的作品页面点击悬浮按钮、右键菜单或工具栏，将公开作品链接发送到本机万象下载器。",
-  "version": "2.12.0",
+  "version": "2.12.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsGw40YyEYJYRK8N7GvSGjiQ6xF0W1K+ZMrSEOfq6LimzyahLszaVMmvuvRAugRena9ahKY3L+EOFiMHBSthv9S7z7TOGQnhWDTytQlOCwsejibmMZIyX2RVczfT6OHW8BypqaS/r2fjGsWUv5SUJvLEQLDyA4rxHeuwJmBSJVT01gbnc0b8CasSB5lpWmekTr/BVvVD1FjrDMQLttQBGUO0wG3GG0l7zscw6lARFChtJcVWT/T3YVdoCw/oUnagoLBpChko0PxwZS85fXeyfjE4LjDLyNtrphRbxBxVtKw5rZB57yZ7sHBl3FJACO0GD+L2ShBzfMp9KvQg9UQ9VowIDAQAB",
   "minimum_chrome_version": "106",
   "permissions": ["contextMenus", "alarms"],

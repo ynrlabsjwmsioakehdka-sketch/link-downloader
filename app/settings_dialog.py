@@ -1023,8 +1023,8 @@ class SettingsPanel(ui.Overlay):
             self._row(lay, name, desc)
         self._section(lay, '软件更新')
         self.app_check_btn = _btn('检查更新', self._check_app)
-        self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
-                                        '便携版下载新的压缩包解压覆盖。设置和历史记录都会保留',
+        self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}', '安装版和便携版均可从 GitHub 下载并校验更新。'
+                                        '安装完成后自动重启，保留设置、任务和历史记录',
                                         self.app_check_btn)
         self._row(lay, '启动时检查软件新版本', '有新版本时在侧边栏左下角提示，可以选择跳过某个版本', self._toggle('check_app_update'))
         self._section(lay, '数据')
@@ -1043,7 +1043,7 @@ class SettingsPanel(ui.Overlay):
         lay.addLayout(h)
 
     def _check_app(self):
-        from . import app_update
+        from . import app_update, update_ui
         self._app_rel = getattr(self, '_app_rel', None)
         if self._app_rel:           # 已经查到新版：按钮变成「查看更新」
             self.win.show_update(self._app_rel)
@@ -1055,7 +1055,7 @@ class SettingsPanel(ui.Overlay):
 
         def work():
             try:
-                self._sig.app_done.emit(app_update.check('windows', proxy=proxy), '')
+                self._sig.app_done.emit(app_update.check('windows', proxy=proxy, portable=update_ui.portable_copy()), '')
             except Exception as e:  # noqa: BLE001
                 self._sig.app_done.emit(None, str(e))
         threading.Thread(target=work, daemon=True).start()

@@ -24,6 +24,9 @@ import os
 import re
 import urllib.error
 import urllib.request
+import urllib.parse
+import tempfile
+import time
 
 from . import APP_VERSION, GITHUB_URL, PRODUCT, REPO
 
@@ -98,7 +101,7 @@ def parse_notes(body, platform):
     return [{'title': '', 'items': plain}] if plain else []
 
 
-def parse_release(data, platform, current=APP_VERSION):
+def parse_release(data, platform, current=APP_VERSION, *, portable=False):
     """从 GitHub API 返回的发布信息里找这个平台比 current 新的版本。没有新版返回 None。
     返回 {'version', 'page', 'download', 'notes', 'sections', 'published', 'size', 'digest', 'name'}：
     sections 是分好组的更新内容（见 parse_notes），published 发布时间（ISO 格式），
@@ -113,6 +116,8 @@ def parse_release(data, platform, current=APP_VERSION):
     best, asset = None, None
     for a in data.get('assets') or []:
         name = a.get('name') or ''
+        if portable and (platform != 'windows' or not name.endswith('-windows.zip')):
+            continue
         m = rx.fullmatch(name)
         if (not m or _norm(m.group(1)) > _norm(tag) or a.get('state', 'uploaded') != 'uploaded'
                 or a.get('browser_download_url') != f'{GITHUB_URL}/releases/download/{tag}/{name}'):
@@ -134,14 +139,25 @@ def parse_release(data, platform, current=APP_VERSION):
             'name': asset.get('name') or ''}
 
 
+class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    """Only allow the HTTPS redirects used by GitHub release assets."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urllib.parse.urlsplit(newurl)
+        if (req.full_url == _API or url.scheme != 'https'
+                or url.netloc not in ('github.com', 'release-assets.githubusercontent.com',
+                                      'objects.githubusercontent.com', 'github-releases.githubusercontent.com')):
+            raise RuntimeError('更新链接重定向到非授权地址，已停止下载')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _opener(proxy=''):
     """设置里填了 http(s) 代理就用它；没填（或者是 urllib 不支持的 socks 代理）跟随系统代理。"""
     if proxy and proxy.lower().startswith(('http://', 'https://')):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
-    return urllib.request.build_opener()
+        return urllib.request.build_opener(_ReleaseRedirect(), urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
+    return urllib.request.build_opener(_ReleaseRedirect())
 
 
-def check(platform, current=APP_VERSION, timeout=10, proxy='', *, explain=False):
+def check(platform, current=APP_VERSION, timeout=10, proxy='', *, explain=False, portable=False):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
     req = urllib.request.Request(_API, headers={'User-Agent': 'WanxiangDownloader-update-check',
                                                 'Accept': 'application/vnd.github+json'})
@@ -156,7 +172,7 @@ def check(platform, current=APP_VERSION, timeout=10, proxy='', *, explain=False)
         if r.geturl() != _API:
             raise RuntimeError('更新源已重定向，已停止检查')
         data = json.load(r)
-    selected = parse_release(data, platform, current)
+    selected = parse_release(data, platform, current, portable=portable)
     # A desktop-only release must never point the Android installation flow to
     # a CI artifact, a debug build or a different application ID.
     if (explain and platform == 'android' and not selected
@@ -174,57 +190,80 @@ def _sha256(path):
     return h.hexdigest().lower()
 
 
-def valid_installer(rel):
-    """仅允许自有稳定版本下的 Windows 安装文件。"""
+def valid_installer(rel, platform='windows', *, portable=False):
+    """只接受本仓库里与目标系统、版本和 SHA-256 匹配的安装文件。"""
+    if platform not in _ASSET or (portable and platform != 'windows'):
+        return False
     name, tag = rel.get('name') or '', rel.get('tag') or ''
-    match = _ASSET['windows'].fullmatch(name)
-    return bool(match and name.endswith('-setup.exe') and _TAG.fullmatch(tag)
+    match = _ASSET[platform].fullmatch(name)
+    suffix = '-android.apk' if platform == 'android' else ('-windows.zip' if portable else '-setup.exe')
+    return bool(match and name.endswith(suffix) and _TAG.fullmatch(tag)
                 and _norm(APP_VERSION) < _norm(match.group(1)) <= _norm(tag)
                 and rel.get('version') == match.group(1)
+                and rel.get('page') == f'{GITHUB_URL}/releases/tag/{tag}'
                 and rel.get('download') == f'{GITHUB_URL}/releases/download/{tag}/{name}'
                 and re.fullmatch('[0-9a-f]{64}', rel.get('digest') or ''))
 
 
-def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, proxy=''):
-    """电脑版应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。
+def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, proxy='', *, platform='windows', portable=False):
+    """双端应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。
     没有校验值、或者校验不通过，一律抛异常并删掉文件——来路说不清的安装包绝不运行。
     之前已经下载好、校验也对得上的（下载完选了「稍后安装」）直接用，不重新下载。取消时抛 InterruptedError。"""
-    if not valid_installer(rel):
+    if not valid_installer(rel, platform, portable=portable):
         raise RuntimeError('这个版本没有可以直接安装的安装包，请到下载页下载')
+    expected = int(rel.get('size') or 0)
+    if not 0 < expected <= 1024 ** 3:
+        raise RuntimeError('安装包大小无效，请重新检查版本')
+    if cancelled and cancelled():
+        raise InterruptedError('已取消')
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, re.sub(r'[^\w.\-]', '_', rel['name']))
-    try:
-        if os.path.exists(path) and _sha256(path) == rel['digest']:
-            if progress:
-                progress(1.0)
-            return path
-    except OSError:
-        pass
-    part = path + '.part'
-    h = hashlib.sha256()
-    req = urllib.request.Request(rel['download'], headers={'User-Agent': 'WanxiangDownloader-update'})
-    try:
-        with _opener(proxy).open(req, timeout=timeout) as r, open(part, 'wb') as f:
-            total = int(r.headers.get('Content-Length') or 0) or rel.get('size') or 0
-            done = 0
-            while chunk := r.read(256 * 1024):
-                if cancelled and cancelled():
-                    raise InterruptedError('已取消')
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if progress and total:
-                    progress(min(1.0, done / total))
+    def check_cancel():
         if cancelled and cancelled():
             raise InterruptedError('已取消')
-        if h.hexdigest().lower() != rel['digest']:
-            raise RuntimeError('下载的安装包校验不通过（可能没下完整，或者被改动过），已经删除、没有运行。可以重试，或到下载页下载')
+
+    if os.path.lexists(path):
+        if (not os.path.islink(path) and os.path.isfile(path) and os.path.getsize(path) == expected
+                and _sha256(path) == rel['digest']):
+            check_cancel()
+            if progress:
+                progress(1.0)
+            check_cancel()
+            return path
+        os.unlink(path)
+    check_cancel()
+    h = hashlib.sha256()
+    req = urllib.request.Request(rel['download'], headers={'User-Agent': 'WanxiangDownloader-update'})
+    part = None
+    try:
+        with _opener(proxy).open(req, timeout=timeout) as r:
+            check_cancel()
+            if r.status != 200 or int(r.headers.get('Content-Length', expected)) != expected:
+                raise RuntimeError('服务器返回的安装包大小与发布记录不一致')
+            done, last = 0, None
+            with tempfile.NamedTemporaryFile(prefix=rel['name'] + '.', suffix='.part', dir=folder, delete=False) as f:
+                part = f.name
+                while chunk := r.read(256 * 1024):
+                    check_cancel()
+                    done += len(chunk)
+                    if done > expected:
+                        raise RuntimeError('安装包超过发布记录的大小')
+                    f.write(chunk)
+                    h.update(chunk)
+                    now = time.monotonic()
+                    if progress and (last is None or now - last >= 0.08 or done == expected):
+                        progress(done / expected)
+                        last = now
+                    check_cancel()
+        if done != expected or h.hexdigest().lower() != rel['digest']:
+            raise RuntimeError('安装包 SHA256 校验不通过，已停止安装。请重试。')
+        check_cancel()
         os.replace(part, path)
-    except BaseException:
-        for x in (part, path):
+        part = None
+        return path
+    finally:
+        if part:
             try:
-                os.remove(x)
-            except OSError:
+                os.unlink(part)
+            except FileNotFoundError:
                 pass
-        raise
-    return path

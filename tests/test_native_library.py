@@ -1,5 +1,6 @@
 """Regression coverage for shared records, desktop readers, exports and update routing."""
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -92,6 +93,45 @@ class MaterialTest(unittest.TestCase):
         self.assertNotIn('无效', doc.caption)
         self.assertEqual(doc.caption.count('缺少'), 2)
         self.assertEqual(catalog(self.folder).source, self.folder)
+
+    def test_index_exports_only_declared_archive_files(self):
+        index = self.folder / 'index.html'
+        index.write_text('<main><video src="article-assets/v.mp4"></video></main>', encoding='utf8')
+        (self.folder / 'article.md').write_text('视频', encoding='utf8')
+        media = self.folder / 'article-assets'
+        (media / 'original').mkdir(parents=True)
+        files = ['v.mp4', 'original/v.ts', 'original/v.aac', 'extra.mp3']
+        for name in files:
+            (media / name).write_bytes(name.encode('ascii'))
+        (self.folder / 'private.txt').write_text('unrelated', encoding='utf8')
+        asset = dict(type='video', status='saved', path='article-assets/v.mp4',
+                     original='article-assets/original/v.ts', original_audio='article-assets/original/v.aac')
+        manifest = self.folder / 'manifest.json'
+        manifest.write_text(json.dumps(dict(version=1, assets=[asset])), encoding='utf8')
+        doc = catalog(index)
+        self.assertEqual(doc.source, self.folder)
+        self.assertEqual(catalog(self.folder).members, doc.members)
+        out = self.root / 'destination'
+        out.mkdir()
+        dest = export_copy(doc.source, out, members=doc.members)
+        self.assertEqual(catalog(dest).items[0].path, dest / 'article-assets/v.mp4')
+        self.assertFalse((dest / 'private.txt').exists())
+        self.assertFalse((dest / 'article-assets/extra.mp3').exists())
+        self.assertEqual(len(doc.members), 6)
+        for name in doc.members:
+            self.assertEqual((dest / name).read_bytes(), (self.folder / name).read_bytes())
+        asset['path'] = 'article-assets/../private.txt'
+        manifest.write_text(json.dumps(dict(version=1, assets=[asset])), encoding='utf8')
+        self.assertEqual(catalog(index).source, index)
+
+    def test_failed_bundle_export_never_publishes_partial_files(self):
+        (self.folder / 'index.html').touch()
+        out = self.root / 'target'
+        out.mkdir()
+        for missing in ('missing.mp4', '../private.txt'):
+            with self.assertRaises((OSError, ValueError)):
+                export_copy(self.folder, out, members=(Path('index.html'), Path(missing)))
+            self.assertFalse(list(out.iterdir()))
 
     def test_export_preserves_original_and_cleans_failed_copy(self):
         (self.folder / '正文.txt').write_bytes(b'abc')

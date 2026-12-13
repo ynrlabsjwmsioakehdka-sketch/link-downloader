@@ -47,6 +47,10 @@ jobs:
           set -euo pipefail
           tag=$(python tools/release_contract.py guard)
           if [[ "$PUBLISH" == true ]]; then
+            if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$(git rev-parse HEAD)" ]]; then
+              echo "::error::正式发布必须指向当前 main 提交。"
+              exit 1
+            fi
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               python tools/release_contract.py guard --tag "$GITHUB_REF_NAME"
             elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
@@ -180,9 +184,8 @@ jobs:
         run: |
           echo "signed=$READY" >> "$GITHUB_OUTPUT"
           if [[ "$READY" != true ]]; then
-            warning="未完整配置 Android 密钥库、口令、别名或 ANDROID_CERT_SHA256。仅保留 unsigned-android 构建演练，正式发布仅含 Windows 和浏览器扩展。"
-            echo "::warning::$warning"
-            echo "$warning" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::正式签名未配置完整。保留无签名演练产物，停止发布，避免遗漏 Android 更新。"
+            exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.mode.outputs.signed == 'true'
@@ -278,15 +281,10 @@ jobs:
           tag="$TAG"
           python tools/release_contract.py guard --tag "$tag"
           prefix="dist/installer/WanxiangDownloader-$VERSION"
-          opts=()
-          files=("$prefix-windows-setup.exe" "$prefix-windows.zip" "$prefix-extension.zip" dist/installer/SHA256SUMS)
-          case "$SIGNED" in
-            true) files+=("$prefix-android.apk") ;;
-            false) opts+=(--without-android) ;;
-            *) echo "::error::未能确定签名状态，停止发布"; exit 1 ;;
-          esac
-          python tools/release_contract.py combine "${opts[@]}"
-          python tools/release_contract.py notes "${opts[@]}" > "$RUNNER_TEMP/release-notes.md"
+          [[ "$SIGNED" == true ]]
+          files=("$prefix-windows-setup.exe" "$prefix-windows.zip" "$prefix-extension.zip" "$prefix-android.apk" dist/installer/SHA256SUMS)
+          python tools/release_contract.py combine
+          python tools/release_contract.py notes > "$RUNNER_TEMP/release-notes.md"
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py advance --from-stdin
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
@@ -299,10 +297,10 @@ jobs:
           gh release create "$tag" --verify-tag --draft --title "万象下载器 $VERSION" \
             --notes-file "$RUNNER_TEMP/release-notes.md" "${files[@]}"
           id=$(gh release view "$tag" --json databaseId --jq .databaseId)
-          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | python tools/release_contract.py draft "${opts[@]}"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | python tools/release_contract.py draft
           gh release edit "$tag" --draft=false --latest
           for n in {1..8}; do
-            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py latest --from-stdin "${opts[@]}"; then
+            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" | python tools/release_contract.py latest --from-stdin; then
               echo "已校验 [正式发布]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag) 的摘要、文件名、版本和双端更新选择。包含正式 APK 为 $SIGNED。" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi

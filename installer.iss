@@ -1,4 +1,4 @@
-; 万象下载器 安装包（Inno Setup 6）
+﻿; 万象下载器 安装包（Inno Setup 6）
 ; 由 打包.bat 调用：ISCC /DAppVersion=x.y.z installer.iss
 ; 先运行 PyInstaller 生成 dist\万象下载器，再打成安装包 dist\installer\WanxiangDownloader-x.y.z-windows-setup.exe
 ;
@@ -43,7 +43,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ; 升级时如果软件开着，先关掉它（托盘里的也算）
-CloseApplications=force
+CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}
@@ -73,48 +73,47 @@ Filename: "{app}\{#AppExe}"; Description: "现在打开{#AppName}"; Flags: nowai
 ; 软件内更新是静默安装（/SILENT，只显示进度）：装完直接打开新版
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 
-[UninstallRun]
-; 卸载前先结束从安装文件夹里运行的程序（软件本身、网盘引擎、ffmpeg 等）。按路径找、不按进程名，
-; 别处同名的程序（比如另一份解压版）不会被关掉。命令参数由 [Code] 里的 KillArgs 生成。
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:KillArgs}"; Flags: runhidden; RunOnceId: "KillApp"
-
 [Messages]
 chs.WelcomeLabel2=将在你的电脑上安装 [name/ver]。%n%n一个输入框，解析视频和网盘分享链接。%n%n设置、历史记录和登录信息保存在你的用户数据文件夹里，以后升级或重装都不会丢。
 
 [Code]
-// powershell.exe 的参数：结束从安装文件夹里运行的所有程序（软件本身、网盘引擎、ffmpeg 等，新旧 exe 名都算）。
-// 只认路径在安装文件夹里的进程，不按进程名：别处的同名程序（另一份解压版、别的软件的 ffmpeg）不会被误杀。
-// 跳过 unins*：卸载时卸载程序自己也在安装文件夹里。
-// 升级（PrepareToInstall）和卸载（[UninstallRun]）都用它。
-function KillArgs(Param: String): String;
-var
-  Dir, Q: String;
-begin
-  Dir := ExpandConstant('{app}');
-  Q := '''';
-  StringChangeEx(Dir, Q, Q + Q, True);   // PowerShell 单引号字符串里的 ' 要写两遍
-  // Escape：文件夹名里的 [ ] 不能当通配符
-  Result := '-NoProfile -NonInteractive -Command "Get-Process | Where-Object Path -like ([WildcardPattern]::Escape(' +
-            Q + Dir + Q + ') + ' + Q + '\*' + Q + ') | Where-Object Name -notlike ' + Q + 'unins*' + Q +
-            ' | Stop-Process -Force -ErrorAction SilentlyContinue"';
-end;
+// 更新请求仅等待发起进程，不强制结束同目录的其他程序。
+function OpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
 
-// 升级前：先结束从安装文件夹里运行的程序，再去掉旧文件的只读属性。
-// 否则 [InstallDelete] 删旧的 _internal 时会报「MoveFile 失败，错误代码 5，拒绝访问」。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
+  ResultCode, PID: Integer;
+  Parent: THandle;
 begin
   Result := '';
+  PID := StrToIntDef(ExpandConstant('{param:WANXIANGPID|0}'), 0);
+  if PID > 0 then
+  begin
+    Parent := OpenProcess($00100000, False, PID);
+    if Parent <> 0 then
+    begin
+      try
+        if WaitForSingleObject(Parent, 60000) <> 0 then
+        begin
+          Result := '旧版尚未退出，请在关闭程序后重试。';
+          Exit;
+        end;
+      finally
+        CloseHandle(Parent);
+      end;
+    end;
+  end;
   if not FileExists(ExpandConstant('{app}\{#AppExe}')) then
   begin
     if DirExists(ExpandConstant('{app}\_internal')) then
       Result := '这个目录包含其他程序的文件，请选择一个空目录。';
     Exit;
   end;
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), KillArgs(''), '', SW_HIDE,
+  Exec(ExpandConstant('{sys}\attrib.exe'), '-R "' + ExpandConstant('{app}\_internal') + '\*" /S /D', '', SW_HIDE,
        ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\attrib.exe'), '-R "' + ExpandConstant('{app}') + '\*" /S /D', '', SW_HIDE,
-       ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
 end;

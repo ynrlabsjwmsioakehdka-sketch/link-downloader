@@ -4,9 +4,7 @@
 - UpdateDialog：点开后的更新窗口。顶部是星芒图标、「万象下载器 x.y.z」和一行灰色小字（当前版本 · 发布日期 ·
   安装包大小）；中间是按「新功能 / 改进 / 修复」分组的更新内容（多了在窗口里滚动，不截断）；底部是
   「下载并安装 / 以后再说 / 跳过此版本」和「在 GitHub 查看完整说明」。
-- 应用内更新：点「下载并安装」后在窗口里显示进度，下载 -windows-setup.exe，用 GitHub 给出的 sha256 核对，
-  通过后启动安装程序并退出软件；核对不通过绝不运行。便携版（解压即用的 zip）、从源码运行、
-  GitHub 没给校验值时，按钮是「去下载页」。
+- 安装版交给 Inno Setup，便携版交给独立更新进程。两者都在安装前重新核对文件。
 """
 import datetime
 import html
@@ -20,7 +18,7 @@ from PySide6.QtCore import QObject, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from . import APP_NAME, APP_VERSION, app_update, icons, proc_job, ui
+from . import APP_NAME, APP_VERSION, PRODUCT, app_update, icons, proc_job, ui
 from .config import DATA, ROOT
 from .theme import c
 
@@ -67,8 +65,16 @@ def installed_copy():
     return bool(getattr(sys, 'frozen', False)) and os.path.exists(os.path.join(ROOT, 'unins000.exe'))
 
 
+def portable_copy():
+    return (bool(getattr(sys, 'frozen', False)) and not installed_copy()
+            and os.path.basename(sys.executable).casefold() == (PRODUCT + '.exe').casefold()
+            and os.path.isdir(os.path.join(ROOT, '_internal')))
+
+
 def can_install(rel):
-    return installed_copy() and app_update.valid_installer(rel)
+    if installed_copy():
+        return app_update.valid_installer(rel)
+    return portable_copy() and app_update.valid_installer(rel, portable=True)
 
 
 def clean_downloads():
@@ -78,7 +84,7 @@ def clean_downloads():
     except OSError:
         return
     for name in names:
-        m = re.match(r'WanxiangDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.part)?$', name)
+        m = re.match(r'WanxiangDownloader-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)((?:\.[\w-]+)?\.part)?$', name)
         if m and (m.group(2) or app_update._norm(m.group(1)) <= app_update._norm(APP_VERSION)):
             try:
                 os.remove(os.path.join(UPDATE_DIR, name))
@@ -86,14 +92,21 @@ def clean_downloads():
                 pass
 
 
-def run_installer(path):
-    """启动安装程序（它不跟着软件一起退出）。/SILENT：不用再点一遍「下一步」，只显示安装进度，装完自动打开新版。"""
+def run_installer(path, rel):
+    """在后台核实最终文件并交接。只有子进程成功启动，调用者才退出。"""
+    if (not can_install(rel) or not 0 < int(rel.get('size') or 0) <= 1024 ** 3
+            or os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.join(UPDATE_DIR, rel['name']))
+            or os.path.islink(path) or os.path.getsize(path) != rel['size']
+            or app_update._sha256(path) != rel['digest']):
+        raise RuntimeError('更新包已变化或校验失败，未启动安装程序。请重新下载。')
+    if rel['name'].endswith('.zip'):
+        from . import portable_update
+        portable_update.launch(path, ROOT, rel['digest'], rel['version'])
+        return
     with proc_job.detached():
-        try:
-            subprocess.Popen([path, '/SILENT', '/NORESTART'], close_fds=True,
-                             creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
-        except OSError:
-            os.startfile(path, 'open', '/SILENT /NORESTART')
+        subprocess.Popen([path, '/SILENT', '/NORESTART', '/DIR=' + ROOT, f'/WANXIANGPID={os.getpid()}'],
+                         cwd=UPDATE_DIR, close_fds=True, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'),
+                         creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
 
 
 class UpdateHint(ui._HoverButton):
@@ -229,7 +242,7 @@ class UpdateDialog(ui.Dialog):
         for b, fn in ((self.go_btn, self._go), (self.later_btn, self._later)):
             b.clicked.disconnect()
             b.clicked.connect(fn)
-        if not self.direct and getattr(sys, 'frozen', False) and installed_copy():
+        if not self.direct and getattr(sys, 'frozen', False):
             self._set_status('这个版本缺少安装包或有效校验值，请到下载页手动下载。')
         self.sig = _Sig()
         self.sig.progress.connect(self._on_progress)
@@ -293,10 +306,13 @@ class UpdateDialog(ui.Dialog):
         if self._busy:                  # 下载中：这个按钮是「取消」
             self._cancel = True
             self.later_btn.setEnabled(False)
+            self._set_status("正在取消，不会安装…")
             return
         self.finish(None)
 
     def _go(self):
+        if self._busy:
+            return
         if not self.direct:
             QDesktopServices.openUrl(QUrl(self.rel['page']))
             self.finish(None)
@@ -315,7 +331,7 @@ class UpdateDialog(ui.Dialog):
         def work():
             try:
                 path = app_update.download_installer(rel, UPDATE_DIR, self.sig.progress.emit, lambda: self._cancel,
-                                                     proxy=proxy)
+                                                     proxy=proxy, portable=rel['name'].endswith('.zip'))
                 self.sig.done.emit(path, '')
             except InterruptedError:
                 self.sig.done.emit('', 'cancel')
@@ -324,6 +340,8 @@ class UpdateDialog(ui.Dialog):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_progress(self, frac):
+        if self._cancel:
+            return
         self.progress.setValue(round(frac * 1000))
         size = self.rel.get('size') or 0
         self.status.setText(f'正在下载 {frac * 100:.0f}%' + (f' · {fmt_size(size * frac) or "0 MB"} / {fmt_size(size)}'
@@ -335,6 +353,8 @@ class UpdateDialog(ui.Dialog):
         self.later_btn.setEnabled(True)
         self.later_btn.setText('以后再说')
         self.go_btn.setEnabled(True)
+        if self._cancel:
+            path, error = '', 'cancel'
         if path:
             self.installer = path
             self.finish('install')
@@ -343,7 +363,7 @@ class UpdateDialog(ui.Dialog):
         self.skip_btn.show()
         if error == 'cancel':
             self.go_btn.setText('下载并安装')
-            self._set_status('')
+            self._set_status('已取消更新，当前版本可继续使用。')
             return
         # 下载失败或者校验不通过：安装包已经删掉了，没有运行
         self.go_btn.setText('重试')

@@ -735,6 +735,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._core_checked_on_failure = False
         self._core_updating = False
         self._restart_pending = False
+        self._installing_update = False
+        self._tasks_restored = False
         self._force_quit = False         # 退出时不再问「还有任务没下完」（安装新版本前已经问过了）
         self._app_rel = None             # 查到的软件新版本（app_update.parse_release 的结果）
         self.settings = getattr(QApplication.instance(), '_startup_settings', None) or Settings.load()
@@ -3039,7 +3041,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _save_tasks(self, wait=True):
         """wait=False：只在界面线程里收集内容，写文件放到后台（任务状态变化时）；退出时用 wait=True 等它写完。"""
         try:
-            (task_store.save if wait else task_store.save_async)(self.manager.tasks)
+            if self._tasks_restored:
+                (task_store.save if wait else task_store.save_async)(self.manager.tasks)
         except Exception as e:  # noqa: BLE001
             log.warning('保存未完成任务失败: %s', e)
 
@@ -3049,6 +3052,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _apply_restore(self, tasks):
         for t in tasks:
             self.manager.restore(t)
+        self._tasks_restored = True
         if tasks:
             self._save_tasks(wait=False)       # 旧版本留下的 tasks.json 里可能有明文 Cookie：马上按新格式重写
             self.notify(f'已恢复上次未完成的 {len(tasks)} 个任务（已暂停），在「下载」页点「全部继续」')
@@ -3629,7 +3633,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if clean:
                 update_ui.clean_downloads()
             try:
-                rel = app_update.check('windows', proxy=proxy)
+                rel = app_update.check('windows', proxy=proxy, portable=update_ui.portable_copy())
             except Exception as e:  # noqa: BLE001
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
@@ -3675,14 +3679,40 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                                 '选「稍后」的话，安装包留着，下次点「下载并安装」不用重新下载。',
                                 ok='现在安装', cancel='稍后'):
             return
-        try:
-            update_ui.run_installer(path)
-        except Exception as e:  # noqa: BLE001
-            ui.alert(self, '安装程序没有启动', f'{e}\n\n可以到下载页手动下载安装包。')
+        if self._installing_update:
             return
-        self._append_log('info', f'开始安装新版本 {rel["version"]}，软件即将退出')
-        self._force_quit = True
-        self._quit()
+        if not self._tasks_restored:
+            self.notify('正在恢复下载任务，请稍后再安装。')
+            return
+        self._installing_update = True
+        self.setEnabled(False)
+        self.notify('正在保存下载进度并复核更新包…')
+        self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
+        settings = deepcopy(self.settings)
+        tasks = list(self.manager.tasks)
+
+        def handoff():
+            try:
+                settings.save()
+                task_store.save(tasks)
+                update_ui.run_installer(path, rel)
+            except Exception as e:  # noqa: BLE001
+                return str(e) or type(e).__name__
+            return ''
+
+        def launched(error):
+            if error:
+                self._installing_update = False
+                self.setEnabled(True)
+                ui.alert(self, '没有开始安装', f'{error}\n\n当前版本可以继续使用。')
+                return
+            self._append_log('info', f'开始安装新版本 {rel["version"]}，软件即将退出')
+            self._force_quit = True
+            self._restart_pending = False
+            if self.tray:
+                self.tray.hide()
+            self._quit()
+        self._bg(handoff, launched, '准备更新')
 
     def _tray_message(self, title, text, icon=QSystemTrayIcon.Information):
         if self.tray:
@@ -4104,6 +4134,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                                   (f'下载中 {n_run} 个' if n_run else ''))
 
     def closeEvent(self, event):
+        if self._installing_update and not self._force_quit:
+            event.ignore()
+            self._really_quit = False
+            return
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         if (not self._really_quit and self.settings.close_to_tray and self.tray
                 and QSystemTrayIcon.isSystemTrayAvailable()):

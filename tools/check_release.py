@@ -115,6 +115,67 @@ def check_share_filter(tree):
     raise ValueError('APK 合并清单缺少完整的文字分享入口')
 
 
+def _update_paths_member(tree, application_id, resources):
+    """Resolve the provider's own @xml entry. Release AAPT can rename it to e.g. res/4j.xml."""
+    if '"android.permission.REQUEST_INSTALL_PACKAGES"' not in tree:
+        raise ValueError('缺少用户确认安装所需的声明')
+    blocks = re.findall(r'(?ms)^( +)E: provider [^\n]*\n(.*?)(?=^\1\S|\Z)', tree)
+    candidates = [body for _, body in blocks if '"com.videodl.app.UpdateFileProvider"' in body]
+    if (len(candidates) != 1 or f'"{application_id}.updates"' not in candidates[0]
+            or not re.search(r'android:exported\([^)]*\)=\(type 0x12\)0x0\b', candidates[0])
+            or not re.search(r'android:grantUriPermissions\([^)]*\)=\(type 0x12\)0xffffffff\b', candidates[0])):
+        raise ValueError('更新安装组件未正确限制共享范围')
+    metadata = re.findall(r'(?ms)^( +)E: meta-data [^\n]*\n(.*?)(?=^\1\S|\Z)', candidates[0])
+    refs = [ref for _, body in metadata if '"android.support.FILE_PROVIDER_PATHS"' in body
+            for ref in re.findall(r'android:resource\([^)]*\)=@(0x[0-9a-fA-F]+)\b', body)]
+    if len(refs) != 1:
+        raise ValueError('更新安装组件缺少唯一的目录资源引用')
+    values = re.findall(r'(?m)^ +resource (0x[0-9a-fA-F]+) ' + re.escape(application_id)
+                        + r':xml/update_paths:[^\n]*\n +\(string(?:8|16)\) "([^"]+)"', resources)
+    if (len(values) != 1 or refs[0] != values[0][0]
+            or not re.fullmatch(r'res/(?:xml/)?[A-Za-z0-9_-]+\.xml', values[0][1])):
+        raise ValueError('合并清单与更新目录资源不匹配')
+    return values[0][1]
+
+
+def _check_update_paths(paths):
+    # Refuse extra roots or a broader path even if the expected cache entry also exists.
+    if (re.findall(r'(?m)^ +E: (\S+)', paths) != ['paths', 'cache-path']
+            or re.findall(r'(?m)^ +A: path="([^"]*)"', paths) != ['app-updates/ready/']
+            or re.findall(r'(?m)^ +A: name="([^"]*)"', paths) != ['apk']):
+        raise ValueError('更新安装组件只能共享已验证的安装包目录')
+
+
+def check_update_provider(tree, archive, application_id, aapt='aapt'):
+    """Fail the build if Android would try to create an absent or misconfigured provider."""
+    apk = str(archive.filename)
+    resources = subprocess.check_output([aapt, 'dump', '--values', 'resources', apk]).decode('utf-8', 'replace')
+    member = _update_paths_member(tree, application_id, resources)
+    if member not in archive.namelist():
+        raise ValueError('更新目录资源未打入 APK')
+    paths = subprocess.check_output([aapt, 'dump', 'xmltree', apk, member]).decode('utf-8', 'replace')
+    _check_update_paths(paths)
+    # DEX class_defs, not just the string pool. A reference alone cannot instantiate the provider.
+    name = b'Lcom/videodl/app/UpdateFileProvider;'
+    for part in archive.namelist():
+        if not re.fullmatch(r'classes[0-9]*\.dex', part):
+            continue
+        dex = archive.read(part)
+        if name not in dex or not dex.startswith(b'dex\n'):
+            continue
+        def word(offset):
+            return struct.unpack_from('<I', dex, offset)[0]
+        strings, types, count, definitions = map(word, (60, 68, 96, 100))
+        for i in range(count):
+            type_id = word(definitions + i * 32)
+            string_id = word(types + 4 * type_id)
+            start = word(strings + 4 * string_id)
+            # ASCII descriptor, length fits a single ULEB128 byte.
+            if dex.startswith(bytes([len(name)]) + name + b'\0', start):
+                return
+    raise ValueError('APK 中没有 UpdateFileProvider 类，无法启动')
+
+
 def check_android(apk, build_tools=None, fingerprint=None, *, unsigned=False):
     def sdk(name):
         if build_tools:
@@ -137,8 +198,9 @@ def check_android(apk, build_tools=None, fingerprint=None, *, unsigned=False):
             raise ValueError('未确认这是无签名的 APK，禁止作为演练产物')
     else:
         verify_android_signatures(sdk('apksigner'), apk, fingerprint)
-    check_share_filter(subprocess.check_output(
-        [sdk('aapt'), 'dump', 'xmltree', str(apk), 'AndroidManifest.xml']).decode('utf-8', 'replace'))
+    tree = subprocess.check_output(
+        [sdk('aapt'), 'dump', 'xmltree', str(apk), 'AndroidManifest.xml']).decode('utf-8', 'replace')
+    check_share_filter(tree)
     if not re.search(r"^native-code: 'arm64-v8a'\s*$", info, re.M) or "sdkVersion:'29'" not in info:
         raise ValueError('APK 最低 API 或架构不符')
     if not unsigned:
@@ -146,6 +208,7 @@ def check_android(apk, build_tools=None, fingerprint=None, *, unsigned=False):
     # Chaquopy 将源码与依赖分别打包。Gradle 可跳过未安装的 NDK，正式包必须包含网盘引擎。
     with ZipFile(apk) as outer:
         checked_members(outer)
+        check_update_provider(tree, outer, re.search(r"package: name='([^']+)'", info)[1], sdk('aapt'))
         if outer.testzip():
             raise ValueError('APK CRC 校验失败')
         if not outer.getinfo('lib/arm64-v8a/libpanengine.so').file_size:
@@ -356,6 +419,11 @@ def validate_selection(data, hashes, platforms):
         chosen = app_update.parse_release(data, platform, current='0.0.0')
         if not chosen or chosen['name'] != expected or chosen['digest'] != hashes[expected]:
             raise ValueError(f'{platform} 更新器未匹配本版文件或摘要')
+        if platform == 'windows':
+            portable = app_update.parse_release(data, platform, current='0.0.0', portable=True)
+            zip_name = artifacts(Path(), platform)[1].name
+            if not portable or portable['name'] != zip_name or portable['digest'] != hashes[zip_name]:
+                raise ValueError('便携更新未匹配压缩包或摘要')
         if app_update.parse_release(data, platform, current=APP_VERSION):
             raise ValueError(f'{platform} 同版误报更新')
 

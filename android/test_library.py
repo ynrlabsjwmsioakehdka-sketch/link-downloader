@@ -52,6 +52,38 @@ class LibraryTests(unittest.TestCase):
                 self.assertEqual(json.loads(query(offset=603)), [])
                 self.assertTrue(all('caption' not in row for row in rows))
 
+    def test_open_parse_prefers_exact_saved_work_not_title_or_latest_page(self):
+        url = 'https://example.org/catalog'
+        parse_id = bridge.parse_add('video', 'p:exact', '同名', '小红书', '', url, '')
+        def save(key, tag, suffix):
+            return self.history.add_record(key, '同名', '小红书', '作者', url, tag, 'content://media/' + suffix,
+                                           123, caption='完整笔记文案' * 50)
+        older = save('p:exact', '图文', 'album')
+        newer = save('p:exact', '1080P', 'movie')
+        self.history.rename(older, '本地新标题')
+        save('p:other', '实况', 'other')
+        for i in range(501):
+            self.put(i)
+        self.history.conn.execute('UPDATE downloads SET ts=1')
+        rows = json.loads(bridge.saved_for_parse(parse_id))
+        self.assertEqual([r['id'] for r in rows], [newer, older])
+        self.assertEqual([r['title'] for r in rows], ['本地新标题', '本地新标题'])
+        self.assertEqual([r['filepath'] for r in rows], ['content://media/movie', 'content://media/album'])
+        self.assertTrue(all('caption' not in r for r in rows))
+        self.assertIn('完整笔记文案', json.loads(bridge.library_item(rows[1]['filepath']))[0]['caption'])
+        bridge.history_delete(newer)
+        self.assertEqual([r['id'] for r in json.loads(bridge.saved_for_parse(parse_id))], [older])
+        bridge.parse_delete(parse_id)
+        self.assertEqual(json.loads(bridge.saved_for_parse(parse_id)), [])
+
+    def test_open_parse_ignores_missing_empty_and_pan_keys(self):
+        for kind, key in [('video', ''), ('pan', 'pan:123'), ('video', 'list:123')]:
+            with self.subTest(kind=kind, key=key):
+                parse_id = bridge.parse_add(kind, key, '标题', '测试', '', '', '')
+                if key != 'list:123':
+                    self.history.add_record(key, '标题', '测试', '', '', '同名', 'content://media/1', 20)
+                self.assertEqual(json.loads(bridge.saved_for_parse(parse_id)), [])
+
     def test_extracts_real_cover_ignoring_invalid_candidates(self):
         self.assertEqual(bridge._cover_url(dict(thumbnail='file:///test', thumbnails=[
             None, {'url': '//example.org/a?x=1&amp;y=3'}, {}])), 'https://example.org/a?x=1&y=3')

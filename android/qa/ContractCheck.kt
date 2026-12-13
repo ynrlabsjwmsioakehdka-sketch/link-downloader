@@ -2,6 +2,7 @@ package com.videodl.app
 
 /** The same classes that Compose uses. No Android runtime or network required. */
 fun main() {
+    checkUpdate()
     fun same(a: String, b: String) = check(workKey(a) == workKey(b))
     fun different(a: String, b: String) = check(workKey(a) != workKey(b))
 

@@ -44,6 +44,17 @@ def review():
             assert dialog.result == 'skip'
             dialog.close()
         QTest.qWait(150)
+    # Late completion must never defeat an earlier Cancel click. Simulate the portable target too.
+    with patch.object(update_ui, 'portable_copy', return_value=True), patch.object(app_update, 'APP_VERSION', '2.12.0'):
+        rel = app_update.parse_release(payload, 'windows', current='2.12.0', portable=True)
+        dialog = update_ui.UpdateDialog(host, rel)
+        dialog.open()
+        assert dialog.direct and dialog.go_btn.text() == '下载并安装'
+        dialog._busy = True
+        dialog._later()
+        dialog._on_done('verified.zip', '')
+        assert not dialog.installer and dialog.result != 'install' and not dialog._busy
+        dialog.close()
     host.close()
 
 

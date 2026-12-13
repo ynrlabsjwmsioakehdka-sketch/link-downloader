@@ -80,6 +80,19 @@ def by_uri(history, uri, row_id=None):
             f"{condition} ORDER BY ts DESC,id DESC LIMIT 1", args))
 
 
+def by_parse(history, parse_id):
+    """Exact work ID only. Return every saved quality, most recent first, without captions.
+
+    A content URI cannot be checked with os.path.exists. The Android caller
+    picks the first readable entry (including partially deleted albums).
+    """
+    with history._lock:
+        return _rows(history.conn.execute(
+            f"SELECT {_FIELDS} FROM downloads WHERE {_WHERE} "
+            "AND vkey=(SELECT pkey FROM parses WHERE id=? AND kind='video' AND pkey<>'') "
+            "ORDER BY ts DESC,id DESC", (int(parse_id),)))
+
+
 def album_keys(history):
     """Only image groups have a separate MediaStore order file."""
     with history._lock:

@@ -41,6 +41,11 @@ bridge._history.add_record('test', 'A', '小红书', '', '', '图文', 'content:
 row, = json.loads(bridge.library_page('caption'))['rows']
 assert row['label'] == '图文' and 'caption' not in row
 assert json.loads(bridge.library_item(row['filepath']))[0]['caption'] == 'caption'
+# A parse from the same work opens its exact download, even with duplicate display titles.
+parse_id = bridge.parse_add('video', 'test', 'A', '小红书', '', '', '')
+bridge._history.add_record('other', 'A', '小红书', '', '', '图文', 'content://media/other', 0)
+saved, = json.loads(bridge.saved_for_parse(parse_id))
+assert saved['id'] == row['id'] and saved['filepath'] == row['filepath'] and 'caption' not in saved
 bridge._history.conn.close()
 with zipfile.ZipFile('sample.zip', 'w') as book:
     book.writestr('index.html', '<main><video><source src="v.mp4"></video></main>')
@@ -50,7 +55,7 @@ with open('sample.zip', 'rb') as book:
     book.seek(video['offset'])
     assert book.read(video['size']) == b'check offset'
 result = dict(version=APP_VERSION, python=sys.version.split()[0], core=__version__,
-              ejs=_bundled.YTDLP_EJS, adapters=ids, history='ok', zip_slice='ok')
+              ejs=_bundled.YTDLP_EJS, adapters=ids, history='ok', saved_for_parse='ok', zip_slice='ok')
 args = json.load(sys.stdin)
 if args.get('online_from'):
     old = json.loads(bridge.app_check(args['online_from']))
