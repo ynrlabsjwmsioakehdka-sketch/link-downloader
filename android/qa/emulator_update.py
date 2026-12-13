@@ -25,6 +25,7 @@ OLD, NEW = os.getenv('BASELINE', ''), os.getenv('TARGET', '')
 OUTPUT = Path('build/emulator-evidence')
 TEMP = Path('build/emulator-cache')
 TASK = 'QA retained batch'
+PAUSED = 'QA paused task'
 RECORD = 'QA retained history'
 LOGIN = 'qa.invalid'
 
@@ -175,6 +176,13 @@ def seed(uid):
     batches = [dict(id=312, provider='quark', title=TASK, url='https://example.invalid/qa',
                     saveDir='/sdcard/Download/WanxiangDownloader', taskIds=['qa-test-task'],
                     state='done', ts=int(time.time() * 1000))]
+    batches.append({**batches[0], 'id': 313, 'title': PAUSED, 'state': 'active', 'taskIds': ['qa-test-paused']})
+    tasks = [dict(id=b['taskIds'][0], provider=b['provider'], name=b['title'], saveDir=b['saveDir'],
+                  createdAt=b['ts'], source={}, state={}, size=1048576,
+                  downloaded=1048576 if b['state'] == 'done' else 262144,
+                  status='completed' if b['state'] == 'done' else 'paused') for b in batches]
+    shell(f'mkdir -p {DATA}/files/pan && chown {uid}:{uid} {DATA}/files/pan && restorecon {DATA}/files/pan')
+    write_fixture(uid, 'files/pan/tasks.json', json.dumps({'tasks': tasks}).encode())
     shell(f'mkdir -p {DATA}/shared_prefs && chown {uid}:{uid} {DATA}/shared_prefs && restorecon {DATA}/shared_prefs')
     write_fixture(uid, 'shared_prefs/pan.xml', prefs(batches=json.dumps(batches)))
     write_fixture(uid, 'shared_prefs/settings.xml', prefs(
@@ -191,6 +199,7 @@ def verify(version):
     # AVD 统一为 1080×2160、420 dpi，首页的菜单/任务图标没有 accessibility label。
     shell('input tap 1000 135')
     locate(TASK)
+    locate(PAUSED)
     snapshot(version + '-task')
     shell('input keyevent BACK')
     start()
@@ -212,11 +221,14 @@ def verify(version):
             settings.find("int[@name='connections']").get('value') == '5', '设置丢失')
     batches = json.loads(ET.fromstring(read_fixture('shared_prefs/pan.xml')).findtext("string[@name='batches']"))
     require(batches[0]['taskIds'] == ['qa-test-task'] and batches[0]['state'] == 'done', '任务信息变化')
+    tasks = json.loads(read_fixture('files/pan/tasks.json'))['tasks']
+    require({t['id']: (t['status'], t['downloaded']) for t in tasks} == {
+        'qa-test-task': ('completed', 1048576), 'qa-test-paused': ('paused', 262144)}, '已暂停或已完成任务进度变化')
     require(shell(f'if [ ! -e {DATA}/files/cookies/qa.invalid.txt ]; then echo encrypted; fi') == 'encrypted',
             '明文测试标记未清理')
     digest = shell(f'sha256sum {DATA}/files/cookies/qa.invalid.bin').split()[0]
     require(re.fullmatch(r'[0-9a-f]{64}', digest), '密文摘要不可用')
-    report(f'{version} 首页、历史下载行、已完成网盘批次与设置可用，测试域名经应用加密后在登录页可识别')
+    report(f'{version} 首页、历史下载行、已完成与暂停任务及保存进度、设置可用，测试域名经应用加密后在登录页可识别')
     return digest
 
 
