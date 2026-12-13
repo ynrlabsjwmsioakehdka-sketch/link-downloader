@@ -1,9 +1,14 @@
 """CPU-only tests of the actual Android Python bridge and SQLite history."""
+import hashlib
+import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from android.app.src.main.python import android_bridge as bridge
+from app import GITHUB_URL, PRODUCT, app_update
 from app.history import History
 
 
@@ -112,6 +117,57 @@ class LibraryTests(unittest.TestCase):
                 self.assertEqual(len(table), 33)
                 self.assertEqual(table['0'], original['0'])
                 self.assertIn('499', table)
+
+
+class AppUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.payload = b"APK" * 200_000
+        name = f"{PRODUCT}-2.13.0-android.apk"
+        tag = "v2.13.0"
+        data = {"tag_name": tag, "html_url": f"{GITHUB_URL}/releases/tag/{tag}", "assets": [{
+            "name": name, "size": len(self.payload), "digest": "sha256:" + hashlib.sha256(self.payload).hexdigest(),
+            "browser_download_url": f"{GITHUB_URL}/releases/download/{tag}/{name}",
+        }]}
+        self.enterContext(patch.object(app_update, "APP_VERSION", "2.12.1"))
+        self.release = app_update.parse_release(data, "android", current="2.12.1")
+        self.opener = self.enterContext(patch.object(app_update, "_opener"))
+        self.progress_log = []
+        self.cancel_after_callback = False
+
+    def progress(self, percent):
+        self.progress_log.append(percent)
+
+    def cancelled(self):
+        return self.cancel_after_callback and bool(self.progress_log)
+
+    def prepare(self, payload, **fields):
+        response = io.BytesIO(payload)
+        response.headers = {"Content-Length": str(len(payload))}
+        response.status = 200
+        self.opener.return_value.open.return_value = response
+        return json.loads(bridge.prepare_app_update(json.dumps(self.release | fields), self.folder, self))
+
+    def test_verified_apk_cache_and_progress(self):
+        result = self.prepare(self.payload)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(Path(result["path"]).read_bytes(), self.payload)
+        self.assertTrue(0 < self.progress_log[0] < 100)
+        self.assertEqual(self.progress_log[-1], 100)
+        self.assertEqual(self.prepare(b""), result)
+        self.opener.return_value.open.assert_called_once()
+
+    def test_cancel_and_integrity_errors_leave_no_partial_apk(self):
+        self.assertFalse(self.prepare(self.payload, page="https://example.org")["ok"])
+        self.opener.assert_not_called()
+        for bad in (self.payload[:-1], self.payload[::-1]):
+            self.assertFalse(self.prepare(bad)["ok"])
+            self.assertEqual(list(Path(self.folder).iterdir()), [])
+        self.progress_log.clear()
+        self.cancel_after_callback = True
+        self.assertEqual(self.prepare(self.payload), {"ok": False, "error": "已取消"})
+        self.assertTrue(0 < self.progress_log[-1] < 100)
+        self.assertEqual(list(Path(self.folder).iterdir()), [])
 
 
 if __name__ == '__main__':

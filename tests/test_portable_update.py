@@ -5,7 +5,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -113,10 +112,15 @@ $Digest = $env:WX_DIGEST
         self.package()
         # 模拟打包进程，助手从即将被替换的 _internal 中加载。等待输入期间旧版必须保持原样。
         worker = r"""
-import os, sys
+import os, sys, subprocess
 from pathlib import Path
 from app import portable_update, proc_job, PRODUCT
 proc_job.install()
+class Helper(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        print(self.pid, flush=True)
+subprocess.Popen = Helper
 root = Path(os.environ['WX_ROOT'])
 sys.frozen = True
 sys.executable = str(root / (PRODUCT + '.exe'))
@@ -127,16 +131,18 @@ input()
 """
         with subprocess.Popen([sys.executable, '-c', worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               cwd=self.base, env=self.env) as parent:
+            import _winapi
+            helper_pid = int(parent.stdout.readline())
+            handle = _winapi.OpenProcess(0x00100000, False, helper_pid)
+            self.addCleanup(_winapi.CloseHandle, handle)
             self.assertEqual(parent.stdout.readline().strip(), b'ready')
             self.assertEqual((self.root / PROGRAM).read_bytes(), b'original')
             self.assertFalse(self.previous.exists())
             parent.communicate(input=b'\n', timeout=10)
             self.assertEqual(parent.returncode, 0)
         started = self.root / 'started.txt'
-        for _ in range(300):
-            if started.exists() and not list(self.root.glob('.wx-*')):
-                break
-            time.sleep(.05)
+        # A finished staging directory does not imply that PowerShell has released its cwd.
+        self.assertEqual(_winapi.WaitForSingleObject(handle, 60000), _winapi.WAIT_OBJECT_0)
         self.assertEqual(started.read_text(encoding='utf-8-sig'), str(self.root) + '|1')
         self.assertEqual((self.root / PROGRAM).read_bytes(), self.program)
         self.assertEqual((self.previous / PROGRAM).read_bytes(), b'original')
