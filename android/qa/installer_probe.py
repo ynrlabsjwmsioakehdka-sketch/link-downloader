@@ -37,7 +37,7 @@ class _ProbeResponse(_io.BufferedReader):
 
     def read(self, count=-1):
         if self.pace:
-            time.sleep(0.085)
+            time.sleep(1.5)
         return super().read(count)
 
 class _ProbeTransport:
@@ -80,6 +80,8 @@ def stage():
         qa = original.replace(old_name, f'applicationId = "{PROBE}"').replace(
             original_signature, 'signingConfig = signingConfigs.getByName("debug")')
         qa = qa.replace('manifestPlaceholders["appLabel"] = "万象下载器"', 'manifestPlaceholders["appLabel"] = "万象下载器 QA"')
+        qa = qa.replace('arm64-v8a', 'x86_64').replace('aarch64-linux-android', 'x86_64-linux-android')
+        qa = qa.replace('environment("GOARCH", "arm64")', 'environment("GOARCH", "amd64")')
         gradle.write_text(qa, encoding='utf8')
         for version in (ui.NEW, ui.OLD):
             if version == ui.OLD:
