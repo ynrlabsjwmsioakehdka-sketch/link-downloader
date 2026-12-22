@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 
@@ -175,7 +176,15 @@ def install(version, replace=False):
 def write_fixture(uid, path, data):
     # 只在一次性 AVD 中写入本测试生成的文件，保留 app 数据目录的 SELinux 标签。
     dest = DATA + '/' + path
-    shell(f'cat > {dest} && chown {uid}:{uid} {dest} && chmod 600 {dest} && restorecon {dest}', data=data)
+    # Windows 下 adb shell 的标准输入会把数据库中的 CRLF 转为 LF。
+    # 用文件传输协议写入，验收前核对每份样本，避免把传输损坏误报为升级丢失。
+    with tempfile.TemporaryDirectory(dir=TEMP) as folder:
+        source = Path(folder) / 'fixture'
+        source.write_bytes(data)
+        adb('push', str(source), dest)
+    shell(f'chown {uid}:{uid} {dest} && chmod 600 {dest} && restorecon {dest}')
+    require(hashlib.sha256(data).hexdigest() == shell(f'sha256sum {dest}').split()[0],
+            f'写入测试样本后摘要不一致 {path}')
 
 
 def read_fixture(path):
