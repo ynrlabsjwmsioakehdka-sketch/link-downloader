@@ -1,7 +1,7 @@
 """Run the real Inno/portable upgrades only on a disposable GitHub-hosted Windows VM.
 
-Both public baseline clients and the newly installed clients run unmodified. The
-intermediate GUI uses the current updater with the baseline version and path.
+The default drives the unmodified release UI. A source-level simulation is available
+only via explicit opt-in and never replaces a failed packaged update.
 """
 from __future__ import annotations
 
@@ -43,7 +43,9 @@ def report(message):
 
 def fetch(folder):
     tag = 'v' + OLD
-    assert app_update._TAG.fullmatch(tag) and app_update._norm(OLD) < app_update._norm(APP_VERSION)
+    assert app_update._TAG.fullmatch(tag)
+    if os.environ.get('PREFLIGHT') != 'true':
+        assert app_update._norm(OLD) < app_update._norm(APP_VERSION)
     rel = json.loads(subprocess.check_output(['gh', 'api', f'repos/{REPO}/releases/tags/{tag}']))
     for portable in (False, True):
         item = app_update.parse_release(rel, 'windows', current='0', portable=portable)
@@ -63,7 +65,7 @@ def fixtures(home, seed):
     media = home / 'example.txt'
     cookie = Path(core.COOKIE_DIR) / 'qa.invalid.bin'
     if seed:
-        Settings(nickname='升级验收', hotkey='', check_app_update=False, check_core_update=False, close_to_tray=False,
+        Settings(nickname='升级验收', hotkey='', check_app_update=True, check_core_update=False, close_to_tray=False,
                  auto_parse_clipboard=False, show_tips=False, download_dir=str(home / 'media'), theme='light').save()
         media.write_text('保留已下载文件', 'utf8')
         history.add_record('qa:key', '升级样例', 'B站', '', 'https://qa.invalid/1', '1080p', str(media),
@@ -119,21 +121,117 @@ def process_at(exe):
             return p
 
 
-def close_client(exe, expected, home, stage):
+def listening():
+    with socket.socket() as sock:
+        sock.settimeout(.3)
+        return sock.connect_ex(('127.0.0.1', 18766)) == 0
+
+
+def client(exe, expected, home, stage, reconnect=True):
+    import windows_upgrade_ui as ui
     proc = wait(lambda: process_at(exe))
     assert (exe.parent / '_internal/product-version.txt').read_text('utf8').strip() == expected
-    def listening():
-        with socket.socket() as sock:
-            sock.settimeout(.3)
-            return sock.connect_ex(('127.0.0.1', 18766)) == 0
     wait(listening)
-    connect(home, stage)
+    hwnd = wait(lambda: ui.find_window(proc.pid, APP_NAME))
+    if reconnect:
+        connect(home, stage)
+        report(f'{stage} 正式客户端 {expected} 已启动，Chromium 使用同一配置自动连接，无第二次授权。')
     assert proc.is_running()
-    subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-                    f'if (!(Get-Process -Id {proc.pid}).CloseMainWindow()) {{exit 1}}'], check=True)
+    return proc, hwnd
+
+
+def stop_client(proc, hwnd):
+    import windows_upgrade_ui as ui
+    ui.close(hwnd)
     proc.wait(timeout=40)
     wait(lambda: not listening(), 15)
-    report(f'{stage} 正式客户端 {expected} 已启动，Chromium 使用同一配置自动连接，无第二次授权。')
+
+
+def upgrade(proc, hwnd, kind, exe, home):
+    import winreg
+    import windows_upgrade_ui as ui
+    command = f'"{exe}" --autostart'
+    key = r'Software\Microsoft\Windows\CurrentVersion\Run'
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as run:
+        def startup():
+            try:
+                value, typ = winreg.QueryValueEx(run, PRODUCT)
+            except FileNotFoundError:
+                return None
+            assert typ == winreg.REG_SZ and value == command, '启动命令与预期不符'
+            return value
+
+        assert startup() is None, '并非空白 Windows 用户'
+        # Version 2.12.1 did not offer the toggle. Exercise preservation of a pre-existing
+        # per-user launch command for setup, and verify an absent Run value stays absent for ZIP.
+        if kind == 'setup':
+            winreg.SetValueEx(run, PRODUCT, 0, winreg.REG_SZ, command)
+        try:
+            before = startup()
+            ui.click(hwnd, ui.element(hwnd, f'新版本 {APP_VERSION} · 查看', seconds=60))
+            button = ui.element(hwnd, '下载并安装')
+            ui.element(hwnd, f'{APP_NAME} {APP_VERSION}')
+            ui.shot(hwnd, kind + '-prompt')
+            package = PRODUCT + '-' + APP_VERSION + ('-windows-setup.exe' if kind == 'setup' else '-windows.zip')
+            update = home / 'roaming' / PRODUCT / 'update'
+            target = update / package
+            assert not target.exists()
+            ui.click(hwnd, button)
+            try:
+                wait(lambda: target.exists() or any(update.glob(package + '*.part')), 35)
+                ui.shot(hwnd, kind + '-progress')
+                wait(target.is_file, 150)
+                proc.wait(timeout=60)
+            except Exception:
+                if proc.is_running():
+                    ui.shot(hwnd, kind + '-failed')
+                raise
+            report(f'{kind} 真实 {OLD} 的更新提示和「下载并安装」已点击，生成 {package}，旧进程 PID {proc.pid} 已退出。')
+            new, top = client(exe, APP_VERSION, home, kind + '-after')
+            assert new.pid != proc.pid and not proc.is_running()
+            assert startup() == before
+            report(f'{kind} 正式新版进程 PID {new.pid} 自动重启，覆盖前后自启均为{("开" if before else "关")}。')
+
+            def toggle(on):
+                switch = ui.element(top, '开机自启动', kind='switch')
+                ui.click(top, switch)
+                wait(lambda: bool(startup()) is on, 12)
+                time.sleep(.4)
+                ui.shot(top, f'{kind}-startup-{"on" if on else "off"}')
+
+            ui.settings(top)
+            if before:
+                toggle(False)
+            toggle(True)
+            stop_client(new, top)
+
+            # Start the exact Run command, without invoking an arbitrary value from HKCU.
+            launch = startup()
+            assert launch == command
+            child = subprocess.Popen(launch, cwd=exe.parent)
+            wait(listening, 30)
+            assert child.poll() is None and process_at(exe).pid == child.pid
+            hidden = not ui.find_window(child.pid, APP_NAME)
+            if hidden:
+                assert subprocess.run([exe], cwd=exe.parent, timeout=20).returncode == 0
+            new, top = client(exe, APP_VERSION, home, kind + '-startup')
+            assert new.pid == child.pid and startup() == command
+            report(f'{kind} 执行注册表命令后后台监听可用，启动时{"隐藏主窗口，手动再次启动时唤醒原进程" if hidden else "主界面可见，检查托盘支持"}。')
+            ui.settings(top)
+            toggle(False)
+            stop_client(new, top)
+            subprocess.Popen([exe], cwd=exe.parent)
+            new, top = client(exe, APP_VERSION, home, kind + '-manual', reconnect=False)
+            assert startup() is None
+            ui.settings(top)
+            time.sleep(.4)
+            ui.shot(top, kind + '-off-after-restart')
+            stop_client(new, top)
+            assert startup() is None
+            report(f'{kind} 关闭开机自启动，重启客户端后 Run 值仍为空。未重启虚拟机或执行真实系统登录。')
+        finally:
+            if startup() == command:
+                winreg.DeleteValue(run, PRODUCT)
 
 
 def simulate(root, portable):
@@ -194,11 +292,13 @@ def simulate(root, portable):
 
 
 def exercise():
+    import windows_upgrade_ui as ui
+    preflight = os.environ.get('PREFLIGHT') == 'true'
     with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP'], ignore_cleanup_errors=True) as directory:
         home = Path(directory)
         fetch(home)
         os.environ.pop('GH_TOKEN', None)
-        os.environ['APPDATA'] = str(home / 'roaming')
+        os.environ.update(APPDATA=str(home / 'roaming'), QT_ACCESSIBILITY='1')
         fingerprint = fixtures(home, True)
         connect(home, 'first-approval', True)
         for kind in ('setup', 'portable'):
@@ -213,10 +313,20 @@ def exercise():
                     z.extractall(root.parent)
                 (root / '我的文件.txt').write_text('retain')
                 subprocess.Popen([exe], cwd=root)
-            close_client(exe, OLD, home, kind + '-before')
+            proc, hwnd = client(exe, OLD, home, kind + '-before')
             assert fixtures(home, False) == fingerprint
-            subprocess.run([sys.executable, __file__, str(root), kind], check=True, timeout=250)
-            close_client(exe, APP_VERSION, home, kind + '-after')
+            if preflight:
+                ui.preflight(hwnd, OLD, kind)
+                stop_client(proc, hwnd)
+                report(f'{kind} 已用真实旧版确认常规设置、关于和在线检查入口，未发起安装。')
+                continue
+            if os.environ.get('SIMULATE') == 'true':
+                stop_client(proc, hwnd)
+                subprocess.run([sys.executable, __file__, str(root), kind], check=True, timeout=250)
+                proc, hwnd = client(exe, APP_VERSION, home, kind + '-after')
+                stop_client(proc, hwnd)
+            else:
+                upgrade(proc, hwnd, kind, exe, home)
             assert fixtures(home, False) == fingerprint
             if kind == 'portable':
                 assert (root / '我的文件.txt').read_text() == 'retain'
