@@ -3587,7 +3587,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         """启动一个新的自己（紧接着本进程退出）。"""
         if self.instance is not None:
             self.instance.close()       # 先放开「只能开一个」的锁，不然新进程会以为自己是第二个实例，直接退出
-        args = [sys.executable, *sys.argv[1:]] if getattr(sys, 'frozen', False) else [sys.executable, *sys.argv]
+        from .autostart import FLAG
+        argv = sys.argv[1:] if getattr(sys, 'frozen', False) else sys.argv
+        args = [sys.executable, *(arg for arg in argv if arg != FLAG)]
         try:
             with proc_job.detached():   # 不跟着本进程一起被结束
                 subprocess.Popen(args, cwd=os.getcwd(), close_fds=True)
@@ -4244,7 +4246,7 @@ def setup_app(argv):
     return app
 
 
-def run(instance=None):
+def run(instance=None, *, background=False):
     _setup_logging()
     if sys.platform == 'win32':
         try:
@@ -4263,7 +4265,15 @@ def run(instance=None):
     app.setQuitOnLastWindowClosed(False)    # 关窗口只是缩小到托盘，由「退出」来真正退出
     proc_job.install()                      # 之后启动的 ffmpeg、网盘引擎等子进程跟着软件一起退出
     win = MainWindow(instance)
-    win.show()
+    if background:
+        # Explorer can start after the Run entry. Avoid a flash, but keep the app reachable.
+        def check_tray():
+            if (not getattr(win, '_shutting_down', False) and not win.isVisible() and
+                    (not win.tray or not win.tray.isVisible() or not QSystemTrayIcon.isSystemTrayAvailable())):
+                win.show()
+        QTimer.singleShot(10000, win, check_tray)
+    else:
+        win.show()
     if instance is not None:
         activation_timer = QTimer(win)
         activation_timer.timeout.connect(

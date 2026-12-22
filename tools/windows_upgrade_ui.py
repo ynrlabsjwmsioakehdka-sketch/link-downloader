@@ -7,15 +7,23 @@ from pathlib import Path
 import sys
 import time
 
-if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.environ.get('GITHUB_ACTIONS') != 'true':
-    raise RuntimeError('只能在 GitHub 托管的临时 Windows 虚拟机运行')
-
+# The caller must supply a handle on its own desktop. Registry, installation
+# and startup tests are gated separately in review_upgrade.py.
 sys.coinit_flags = 0
 import comtypes.client
+import win32api
 import win32con as con
 import win32gui as gui
 import win32process
+import win32service
 from PIL import ImageGrab
+
+if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.environ.get('GITHUB_ACTIONS') != 'true':
+    desk = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
+    name = win32service.GetUserObjectInformation(desk, con.UOI_NAME)
+    if not (name.startswith('WanxiangPortableProbe-') and Path(os.environ['APPDATA']).resolve().is_relative_to(
+            Path(__file__).resolve().parents[1] / 'build' / 'only')):
+        raise RuntimeError('仅允许 GitHub 托管虚拟机或隔离的本地测试桌面')
 
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 uia = comtypes.client.GetModule('UIAutomationCore.dll')
@@ -101,10 +109,16 @@ def settings(hwnd):
         gui.EnumWindows(add, None)
         if menus:
             menu = menus[0]
-            # Home selects the first enabled item (avatar), followed by Settings.
-            for key in (con.VK_HOME, con.VK_DOWN, con.VK_RETURN):
-                gui.PostMessage(menu, con.WM_KEYDOWN, key, 1)
-                gui.PostMessage(menu, con.WM_KEYUP, key, 0xC0000001)
+            # With no Bilibili login, the first two enabled entries are Avatar
+            # and Settings. The account status above them is disabled.
+            cond = client.CreatePropertyCondition(uia.UIA_NamePropertyId, '设置')
+            action = client.ElementFromHandle(menu).FindFirst(uia.TreeScope_Descendants, cond)
+            if action:
+                click(menu, action)
+            else:
+                for key in (con.VK_DOWN, con.VK_DOWN, con.VK_RETURN):
+                    gui.PostMessage(menu, con.WM_KEYDOWN, key, 1)
+                    gui.PostMessage(menu, con.WM_KEYUP, key, 0xC0000001)
             break
         time.sleep(.15)
     else:

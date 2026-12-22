@@ -1,5 +1,5 @@
 APP_NAME = '万象下载器'
-APP_VERSION = '2.12.1'
+APP_VERSION = '2.12.2'
 PRODUCT = 'WanxiangDownloader'
 APP_ID = PRODUCT + '.App'
 REPO = 'ynrlabsjwmsioakehdka-sketch/link-downloader'

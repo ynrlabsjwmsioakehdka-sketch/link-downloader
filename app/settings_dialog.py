@@ -180,12 +180,16 @@ class SettingsPanel(ui.Overlay):
         self._refresh_core_version()
         if page:
             self.show_page(page)
+        elif self.stack.currentWidget() is self.pages['general']:
+            self._sync_autostart()
         self.open()
 
     def show_page(self, key):
         for k, n in self.navs.items():
             n.setChecked(k == key)
         self.stack.setCurrentWidget(self.pages[key])
+        if key == 'general':
+            self._sync_autostart()
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -270,8 +274,33 @@ class SettingsPanel(ui.Overlay):
         self.extension_panel = ExtensionPanel(self.win)
         lay.addWidget(self.extension_panel)
 
+    def _sync_autostart(self, enabled=None):
+        from . import autostart
+        if self._autostart_busy:
+            return
+        self._autostart_busy = True
+        self.autostart_toggle.setEnabled(False)
+
+        def apply(state):
+            if not shiboken6.isValid(self.autostart_toggle):
+                return
+            self._autostart_busy = False
+            self.autostart_toggle.setChecked(state.enabled)
+            self.autostart_toggle.setEnabled(state.available)
+            self.autostart_desc.set_status(state.message, error=state.error)
+
+        self.win._bg(lambda: autostart.configure(enabled), apply, '开机自启动')
+
     def _page_general(self, lay):
-        self._section(lay, '外观', first=True)
+        self._section(lay, '启动', first=True)
+        self._autostart_busy = False
+        self.autostart_toggle = Toggle()
+        self.autostart_toggle.setAccessibleName('开机自启动')
+        self.autostart_toggle.setFocusPolicy(Qt.StrongFocus)
+        self.autostart_toggle.clicked.connect(lambda: self._sync_autostart(self.autostart_toggle.isChecked()))
+        self.autostart_desc = self._row(lay, '开机自启动', '登录 Windows 后自动在托盘运行，不打开主窗口',
+                                        self.autostart_toggle)
+        self._section(lay, '外观')
         seg = Segmented([('system', 'monitor', '跟随系统'), ('light', 'sun', '浅色'), ('dark', 'moon', '深色')],
                         self.s.theme)
         seg.changed.connect(self.win.apply_theme)

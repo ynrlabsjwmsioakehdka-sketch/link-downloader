@@ -66,12 +66,14 @@ if __name__ == '__main__':
         selftest(sys.argv[2], sys.argv[3:])
     else:
         from app.single_instance import SingleInstance
-        instance = SingleInstance()
+        from app.autostart import FLAG
+        background = sys.platform == 'win32' and FLAG in sys.argv[1:]
+        instance = SingleInstance(activate=not background)
         try:
             if instance.primary:
                 # 第二次启动只能唤醒主窗口，不能替换正在执行的内核。
                 core_update.install_override()
                 from app.gui import run
-                run(instance)
+                run(instance, background=background)
         finally:
             instance.close()

@@ -46,7 +46,7 @@ def review():
     host.setAttribute(Qt.WA_DontShowOnScreen)
     host.resize(940, 740)
     host.show()
-    baseline = '2.12.0'
+    baseline = '2.12.1'
     notes = (ROOT / '发布说明' / (APP_VERSION + '.md')).read_text('utf8')
     data = release(body=notes, version=APP_VERSION, digest='sha256:' + hashlib.sha256(PAYLOAD).hexdigest())
     data.pop('published_at', None)

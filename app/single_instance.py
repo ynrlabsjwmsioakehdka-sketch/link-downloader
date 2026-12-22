@@ -27,7 +27,7 @@ def default_name():
 
 
 class SingleInstance:
-    def __init__(self, name=None):
+    def __init__(self, name=None, *, activate=True):
         name = name or default_name()
         self._mutex = self._event = None
         self.primary = True
@@ -56,7 +56,7 @@ class SingleInstance:
             if result == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             self.primary = result in (0, 0x80)  # 获得锁，或上一个进程异常退出
-            if not self.primary:
+            if not self.primary and activate:
                 ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
                 if not self._kernel.SetEvent(self._event):
                     raise ctypes.WinError(ctypes.get_last_error())

@@ -44,6 +44,8 @@ private fun AppRelease.metadata() = JSONObject().put("version", version).put("ta
 
 /** Owned by the ViewModel. Never retains an Activity or starts UI from a background callback. */
 class AppInstaller(private val app: Application, private val scope: CoroutineScope, private val idle: () -> Boolean) {
+    var sourceAllowed by mutableStateOf(false)
+        private set
     var busy by mutableStateOf(false)
         private set
     var percent by mutableStateOf(0)
@@ -76,9 +78,10 @@ class AppInstaller(private val app: Application, private val scope: CoroutineSco
         percent = if (cachedOnly) 100 else 0
         status = if (cachedOnly) "正在重新核对安装包" else "正在下载安装包"
         scope.launch {
-            val monitor = UpdateObserver(coroutineContext[Job]!!) { value ->
+            lateinit var monitor: UpdateObserver
+            monitor = UpdateObserver(coroutineContext[Job]!!) { value ->
                 launch {
-                    if (busy && observer?.cancelled() == false) {
+                    if (busy && observer === monitor && !monitor.cancelled()) {
                         percent = value
                         if (value == 100) status = "正在核对文件和应用签名"
                     }
@@ -134,9 +137,10 @@ class AppInstaller(private val app: Application, private val scope: CoroutineSco
     }
 
     fun permissionReturned() {
+        sourceAllowed = canInstall()
         val rel = awaitingPermission ?: return
         awaitingPermission = null
-        if (canInstall()) prepare(rel, cachedOnly = true)
+        if (sourceAllowed) prepare(rel, cachedOnly = true)
         else status = "未允许安装更新。再次点击「下载并安装」可重新授权。"
     }
 

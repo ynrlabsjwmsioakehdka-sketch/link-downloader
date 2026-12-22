@@ -54,6 +54,12 @@ jobs:
       - name: Windows 界面与快捷键
         if: runner.os == 'Windows'
         run: python tools/review_ui.py
+      - name: Windows 开机自启动与素材库缩放
+        if: runner.os == 'Windows'
+        run: |
+          python tools/review_autostart.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/review_library_resize.py
       - name: Windows 更新弹窗
         if: runner.os == 'Windows'
         run: python tools/review_update.py

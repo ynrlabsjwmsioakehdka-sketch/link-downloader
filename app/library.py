@@ -230,6 +230,9 @@ class LibraryPage(QWidget):
         grid.setDefaultDropAction(Qt.CopyAction)
         grid.setResizeMode(QListView.Adjust)
         grid.setVerticalScrollMode(QListView.ScrollPerPixel)
+        # 卡片高度取决于视口宽度。固定滚动条占位，避免临界高度下反复显隐、换行。
+        # FluentStyle 在内容放得下时不画滚动条，和其他滚动页一致。
+        grid.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         grid.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         grid.setUniformItemSizes(True)
         grid.setMouseTracking(True)

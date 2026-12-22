@@ -77,6 +77,21 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 chs.WelcomeLabel2=将在你的电脑上安装 [name/ver]。%n%n一个输入框，解析视频和网盘分享链接。%n%n设置、历史记录和登录信息保存在你的用户数据文件夹里，以后升级或重装都不会丢。
 
 [Code]
+// Only remove the startup entry owned by the copy being uninstalled.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command: String;
+  Key: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    Key := 'Software\Microsoft\Windows\CurrentVersion\Run';
+    if RegQueryStringValue(HKCU, Key, 'WanxiangDownloader', Command) and
+       (CompareText(Command, ExpandConstant('"{app}\{#AppExe}" --autostart')) = 0) then
+      RegDeleteValue(HKCU, Key, 'WanxiangDownloader');
+  end;
+end;
+
 // 更新请求仅等待发起进程，不强制结束同目录的其他程序。
 function OpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
   external 'OpenProcess@kernel32.dll stdcall';

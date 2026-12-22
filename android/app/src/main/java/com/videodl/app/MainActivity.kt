@@ -1954,7 +1954,8 @@ private fun AppUpdateDialog(vm: MainViewModel, activity: ComponentActivity) {
                     BuildConfig.DEBUG -> "测试版无法覆盖安装正式版。"
                     installer.busy -> "${installer.status}  ${installer.percent}%"
                     installer.status.isNotEmpty() -> installer.status
-                    else -> "首次安装更新需在系统设置中允许此来源，返回后请确认安装。"
+                    installer.sourceAllowed -> "已允许此来源安装应用。校验完成后，请在系统弹窗中确认更新。"
+                    else -> "下载并校验后，请在系统设置中允许此来源，返回后确认更新。"
                 }
                 Text(hint, fontSize = 12.sp, color = P.text2, modifier = Modifier.padding(top = 8.dp))
                 if (installer.busy) {

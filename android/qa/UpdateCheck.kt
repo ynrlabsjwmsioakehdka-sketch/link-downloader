@@ -7,11 +7,11 @@ import java.security.MessageDigest
 /** Simulate an older install, a permission round trip and the two real hand-off callbacks. */
 internal fun checkUpdate() {
     val repo = "https://github.com/example/project"
-    val name = "WanxiangDownloader-2.13.0-android.apk"
-    val tag = "v2.13.0"
+    val name = "WanxiangDownloader-2.12.2-android.apk"
+    val tag = "v2.12.2"
     val bytes = ByteArray(600_000) { (it * 17).toByte() }
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-    val release = AppRelease("2.13.0", "$repo/releases/tag/$tag", "$repo/releases/download/$tag/$name", "",
+    val release = AppRelease("2.12.2", "$repo/releases/tag/$tag", "$repo/releases/download/$tag/$name", "",
         size = bytes.size.toLong(), tag = tag, name = name, digest = digest)
     check(release.officialApk(repo))
     listOf(release.copy(download = "https://example.org/$name"), release.copy(page = "$repo/releases/latest"),
