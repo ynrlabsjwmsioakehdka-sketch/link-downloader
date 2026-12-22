@@ -6,7 +6,7 @@ on:
       baseline:
         description: '原版本（只含数字和点）'
         type: string
-        default: '2.12.0'
+        default: '2.12.1'
         required: true
       target:
         description: '新版本，留空只实测原版本'
@@ -27,6 +27,10 @@ on:
         description: '模拟安装时同时检查登录、历史、任务等状态'
         type: boolean
         required: false
+        default: false
+      live_update:
+        description: '用上一版正式 APK 在应用内联网检查、下载并安装最新正式版'
+        type: boolean
         default: false
       install_only:
         description: '仅用于正式包。记录应用启动结果，只验收正式安装、UID 和落盘数据'
@@ -56,6 +60,7 @@ jobs:
       ANDROID_SERIAL: emulator-5554
       SIMULATED: ${{ inputs.simulated }}
       STATE_FIXTURES: ${{ inputs.state_fixtures }}
+      LIVE_UPDATE: ${{ inputs.live_update }}
       INSTALL_ONLY: ${{ inputs.install_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

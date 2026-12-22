@@ -1,4 +1,4 @@
-"""覆盖测试只在 GitHub 新建的空白 AVD 运行，绝不接受外部设备、账号或密钥。
+"""覆盖测试只在专用空白 AVD 运行，绝不接受外部设备、账号或密钥。
 
 python3 android/qa/emulator_update.py fetch     下载并验证正式 APK
 python3 android/qa/emulator_update.py exercise  安装、启动与跨版本复验
@@ -18,6 +18,7 @@ PACKAGE = 'io.github.ynrlabsjwmsioakehdka.wanxiang'
 SIMULATED = os.getenv('SIMULATED') == 'true'
 STATE_FIXTURES = os.getenv('STATE_FIXTURES') == 'true'
 INSTALL_ONLY = os.getenv('INSTALL_ONLY') == 'true'
+LIVE_UPDATE = os.getenv('LIVE_UPDATE') == 'true'
 if SIMULATED:
     PACKAGE += '.upgradeprobe'
 ACTIVITY = PACKAGE + '/com.videodl.app.MainActivity'
@@ -111,7 +112,11 @@ def locate(value, seconds=30):
 
 
 def click(value):
-    x, y, right, bottom = map(int, re.findall(r'\d+', locate(value)['bounds']))
+    tap(locate(value))
+
+
+def tap(node):
+    x, y, right, bottom = map(int, re.findall(r'\d+', node['bounds']))
     shell(f'input tap {(x + right) // 2} {(y + bottom) // 2}')
 
 
@@ -122,7 +127,7 @@ def start():
 
     # PackageManager reports the new version before the installation UI finishes.
     # Wait for the actual result screen so that it cannot cover a premature launch.
-    if SIMULATED and 'versionName=' + NEW in shell('dumpsys package ' + PACKAGE):
+    if (SIMULATED or LIVE_UPDATE) and 'versionName=' + NEW in shell('dumpsys package ' + PACKAGE):
         def install_result():
             view = nodes()
             if any(n.get('package') == PACKAGE for n in view):
@@ -288,6 +293,54 @@ def verify(version):
     return digest
 
 
+def live_install(uid):
+    """Drive the public APK and compare the downloaded bytes with the signed GitHub asset."""
+    write_settings(uid, check_updates=True)
+    start()
+    notice = '新版本 ' + NEW
+    locate(notice, seconds=65)
+    click(notice)
+    locate('下载并安装')
+    snapshot('live-prompt')
+    click('下载并安装')
+    snapshot('live-download')
+
+    def permission_switch():
+        return next((n.attrib for n in nodes() if n.get('package') == 'com.android.settings'
+                     and n.get('checkable') == 'true'), None)
+
+    button = wait(permission_switch, '未进入安装来源授权页', 200)
+    snapshot('live-permission')
+    require(button.get('checked') == 'false', '预期安装来源权限初始关闭')
+    apk = asset(NEW)
+    sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+    require(shell(f'sha256sum {DATA}/cache/app-updates/ready/{apk.name}').split()[0] == sha,
+            '应用实际下载的 APK 摘要与正式发布文件不同')
+    report(f'正式 {OLD} 通过应用内 GitHub 检查下载 {NEW}，安装前缓存 SHA256 与正式包一致')
+    tap(button)
+    wait(lambda: (permission_switch() or {}).get('checked') == 'true', '未授权')
+    shell('input keyevent BACK')
+
+    def installer_button():
+        return next((n.attrib for n in nodes() if n.get('package', '').endswith('packageinstaller')
+                     and n.get('enabled') == 'true' and n.get('text', '').lower() in ('update', '更新')), None)
+
+    confirm = wait(installer_button, '未出现系统更新确认')
+    snapshot('live-confirm')
+    tap(confirm)
+    wait(lambda: 'versionName=' + NEW in shell('dumpsys package ' + PACKAGE), '未更新到预期版本', 140)
+    installed = shell('pm path ' + PACKAGE).splitlines()[0].removeprefix('package:')
+    require(installed.startswith('/data/app/') and installed.endswith('/base.apk'), '未找到正式安装文件')
+    require(shell(f'sha256sum "{installed}"').split()[0] == sha, '安装后的 APK 不匹配')
+    start()
+    snapshot('live-upgraded')
+    stop()
+    dump = shell('dumpsys package ' + PACKAGE)
+    code = int(re.search(r'versionCode=(\d+)', dump)[1])
+    report(f'系统确认后新版首页可用，versionCode {code}。仅首次安装旧包使用 ADB')
+    return code, shell('stat -c %u ' + DATA)
+
+
 def check_footprint():
     """Before any code from the newer APK has had the chance to rewrite these files."""
     result = {}
@@ -351,13 +404,16 @@ def exercise():
         seed(uid)
         marker = verify(OLD)
         if NEW:
-            code2, uid2 = install(NEW, replace=True)
+            code2, uid2 = live_install(uid) if LIVE_UPDATE else install(NEW, replace=True)
             require(uid2 == uid and code2 > code, '覆盖后 UID 变化或版本号未递增')
             require(verify(NEW) == marker, '升级后登录占位数据发生变化')
             report('覆盖前后 UID 和加密标记一致，实际测试未登录第三方账号、未恢复传输中的任务')
             dump = shell('dumpsys package ' + PACKAGE)
             require('android.permission.REQUEST_INSTALL_PACKAGES' in dump and PACKAGE + '.updates' in dump,
                     '缺少安装权限或 FileProvider')
+            if LIVE_UPDATE:
+                report('已由原版客户端完成联网更新，未使用 adb install -r')
+                return
             shell('am start -W -a android.settings.MANAGE_UNKNOWN_APP_SOURCES -d package:' + PACKAGE)
             wait(lambda: any(n.get('package') == 'com.android.settings' for n in nodes()), '未知来源设置')
             snapshot(NEW + '-permission')
@@ -375,6 +431,8 @@ if __name__ == '__main__':
     for value in ([OLD, NEW] if NEW else [OLD]):
         require(re.fullmatch(r'\d+\.\d+\.\d+', value), '非法版本号')
     require(not (SIMULATED and INSTALL_ONLY), '正式包安装验证不能使用模拟包')
+    require(not LIVE_UPDATE or (NEW and not (SIMULATED or INSTALL_ONLY or os.getenv('CANDIDATE_RUN'))),
+            '应用内实测只允许使用已发布的新旧正式版')
     TEMP.mkdir(parents=True, exist_ok=True)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:] == ['fetch']:
