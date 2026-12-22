@@ -302,13 +302,43 @@ def verify(version):
     return digest
 
 
+def open_about(version):
+    shell('input tap 80 135')
+    click('设置')
+    locate('后台与网站登录')
+    shell('input swipe 550 1630 550 650 400')
+    click('关于')
+    return locate('万象下载器 ' + version)
+
+
 def live_install(uid):
     """Drive the public APK and compare the downloaded bytes with the signed GitHub asset."""
     write_settings(uid, check_updates=True)
     start()
     notice = '新版本 ' + NEW
-    locate(notice, seconds=65)
-    click(notice)
+    try:
+        banner = locate(notice, seconds=75)
+    except RuntimeError:
+        # The app intentionally suppresses startup lookup failures. Use the same
+        # manual About entry a user would tap, so failures have a visible reason.
+        report('首页未显示新版本，改由设置中的关于页发起联网检查')
+        row = open_about(OLD)
+        for attempt in range(3):
+            tap(row)
+            try:
+                locate('下载并安装', seconds=32)
+                report('手动检查已打开更新弹窗')
+                break
+            except RuntimeError:
+                snapshot(f'live-check-{attempt}')
+                row = locate('万象下载器 ' + OLD)
+                print('检查结果', row['text'][:180], flush=True)
+                if attempt == 2:
+                    raise
+                time.sleep(5)
+    else:
+        tap(banner)
+        report('从首页版本提示进入更新弹窗')
     locate('下载并安装')
     snapshot('live-prompt')
     click('下载并安装')
