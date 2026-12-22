@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -53,7 +54,16 @@ def fetch(folder):
         subprocess.run(['gh', 'release', 'download', tag, '--pattern', item['name'], '-D', folder], check=True)
         path = folder / item['name']
         assert path.stat().st_size == item['size'] and app_update._sha256(path) == item['digest']
-    report(f'从 GitHub 下载 {OLD} 并验证两个文件的 SHA256。')
+    name = f'{PRODUCT}-{OLD}-extension.zip'
+    extension, = (a for a in rel['assets'] if a['name'] == name)
+    subprocess.run(['gh', 'release', 'download', tag, '--pattern', name, '-D', folder], check=True)
+    path = folder / name
+    assert path.stat().st_size == extension['size'] and 'sha256:' + app_update._sha256(path) == extension['digest']
+    with ZipFile(path) as archive:
+        assert all(Path(member).name == member for member in archive.namelist())
+        archive.extractall(folder / 'extension')
+    assert json.loads((folder / 'extension/manifest.json').read_text('utf8'))['version'] == OLD
+    report(f'从 GitHub 下载 {OLD} 的安装版、便携版、浏览器扩展并验证三份 SHA256。')
 
 
 def fixtures(home, seed):
@@ -96,6 +106,9 @@ def connect(home, stage, approve=False):
     challenges = []
     host = smoke.serve(lambda _: None, lambda _, client: challenges.append(client)) if approve else None
     smoke.OUTPUT = OUT
+    # Use the actual released archive across client restarts, not the checkout's newer code.
+    smoke.EXTENSION = home / 'extension'
+    version = json.loads((smoke.EXTENSION / 'manifest.json').read_text('utf8'))['version']
     try:
         with sync_playwright() as driver:
             browser = smoke.start_browser(driver, home / 'profile')
@@ -106,7 +119,9 @@ def connect(home, stage, approve=False):
                     assert len(challenges) == 1 and host.approve(challenges[0], True)
                 expect(popup.locator('#state')).to_have_text('已连接', timeout=30000)
                 expect(popup.locator('#send')).to_be_enabled()
+                assert popup.evaluate('chrome.runtime.getManifest().version') == version
                 smoke.shot(popup, stage)
+                report(f'{stage} Chromium 实际载入扩展 {version}。')
             finally:
                 browser.close()
     finally:
@@ -204,6 +219,13 @@ def upgrade(proc, hwnd, kind, exe, home):
                 toggle(False)
             toggle(True)
             stop_client(new, top)
+
+            if kind == 'portable':
+                # In the final cycle update the unpacked extension at the same path and keep
+                # the same persistent browser profile used before either client update.
+                bundled = exe.parent / '_internal' / 'extension'
+                assert json.loads((bundled / 'manifest.json').read_text('utf8'))['version'] == APP_VERSION
+                shutil.copytree(bundled, home / 'extension', dirs_exist_ok=True)
 
             # Start the exact Run command, without invoking an arbitrary value from HKCU.
             launch = startup()
