@@ -1,0 +1,47 @@
+从 GitHub 下载 2.12.1 的安装版、便携版、浏览器扩展并验证三份 SHA256。
+
+first-approval Chromium 实际载入扩展 2.12.1。
+
+setup-before Chromium 实际载入扩展 2.12.1。
+
+setup-before 正式客户端 2.12.1 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+setup 真实 2.12.1 的更新提示和「下载并安装」已点击，生成 WanxiangDownloader-2.12.2-windows-setup.exe，旧进程 PID 5672 已退出。
+
+setup-after Chromium 实际载入扩展 2.12.1。
+
+setup-after 正式客户端 2.12.2 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+setup 正式新版进程 PID 5592 自动重启，覆盖前后自启均为开。
+
+setup-startup Chromium 实际载入扩展 2.12.1。
+
+setup-startup 正式客户端 2.12.2 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+setup 执行注册表命令后后台监听可用，启动时隐藏主窗口，手动再次启动时唤醒原进程。
+
+setup 关闭开机自启动，重启客户端后 Run 值仍为空。未重启虚拟机或执行真实系统登录。
+
+setup 覆盖后设置、下载历史、素材、DPAPI 无效测试域名标记和 512/2048 字节暂停任务一致。
+
+portable-before Chromium 实际载入扩展 2.12.1。
+
+portable-before 正式客户端 2.12.1 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+portable 真实 2.12.1 的更新提示和「下载并安装」已点击，生成 WanxiangDownloader-2.12.2-windows.zip，旧进程 PID 5996 已退出。
+
+portable-after Chromium 实际载入扩展 2.12.1。
+
+portable-after 正式客户端 2.12.2 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+portable 正式新版进程 PID 3452 自动重启，覆盖前后自启均为关。
+
+portable-startup Chromium 实际载入扩展 2.12.2。
+
+portable-startup 正式客户端 2.12.2 已启动，Chromium 使用同一配置自动连接，无第二次授权。
+
+portable 执行注册表命令后后台监听可用，启动时隐藏主窗口，手动再次启动时唤醒原进程。
+
+portable 关闭开机自启动，重启客户端后 Run 值仍为空。未重启虚拟机或执行真实系统登录。
+
+portable 覆盖后设置、下载历史、素材、DPAPI 无效测试域名标记和 512/2048 字节暂停任务一致。

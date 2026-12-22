@@ -1,0 +1,4 @@
+WanxiangDownloader-2.12.2-windows-setup.exe {'sha256': '9bb52f1df1fde8f94b5ae2f1b2c3ff5a33c482e25289bbcb5b3dc5786ac3f118', 'size': 142576923, 'progress_events': 181, 'previous': '2.12.1', 'same_version': 'no update', 'sections': 3}
+WanxiangDownloader-2.12.2-windows.zip {'sha256': '0baadc0c3423fe4d13024dd023a0316c186cb1648588d11148a041678c16cd90', 'size': 205956128, 'progress_events': 252, 'previous': '2.12.1', 'same_version': 'no update', 'sections': 3}
+WanxiangDownloader-2.12.2-android.apk {'sha256': '3b987981bd556ef26ea8a39b8191456709900dd9594dc5af306872835d801f16', 'size': 62263389, 'progress_events': 88, 'previous': '2.12.1', 'same_version': 'no update', 'sections': 3}
+{"release": "https://github.com/ynrlabsjwmsioakehdka-sketch/link-downloader/releases/tag/v2.12.2", "artifacts": 4, "hashes": "verified"}

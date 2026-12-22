@@ -1,0 +1,62 @@
+{
+  "before": {
+    "zip": "WanxiangDownloader-2.12.1-windows.zip",
+    "sha256": "6da552ee2cc7cf51f053021ec0808dea34f560a8e148a1057855348d2a55d463",
+    "engine_sha256": "65023c012bcb4785c3bed8a81e4176ecb15e2238c04861505426882c9416ccc0"
+  },
+  "after": {
+    "zip": "WanxiangDownloader-2.12.2-windows.zip",
+    "sha256": "0baadc0c3423fe4d13024dd023a0316c186cb1648588d11148a041678c16cd90",
+    "engine_sha256": "524bf158cea8721231f38d6a2472726791849706ff77e79b2f7231f1c4fb4273"
+  },
+  "pause": {
+    "checkpoint": "paused",
+    "saved": 4194304,
+    "resumed": 4194304,
+    "requested_byte_ranges": [
+      [
+        1048576,
+        2097151
+      ],
+      [
+        3145728,
+        4194303
+      ],
+      [
+        5242880,
+        6291455
+      ],
+      [
+        7340032,
+        8388607
+      ]
+    ],
+    "size": 8388608,
+    "sha256": "97c7d9121578bac7c4a1c9a9faf21d7674bd6954a7289691177bb3b20dedb715"
+  },
+  "shutdown": {
+    "checkpoint": "queued",
+    "saved": 4194304,
+    "resumed": 4194304,
+    "requested_byte_ranges": [
+      [
+        1048576,
+        2097151
+      ],
+      [
+        3145728,
+        4194303
+      ],
+      [
+        5242880,
+        6291455
+      ],
+      [
+        7340032,
+        8388607
+      ]
+    ],
+    "size": 8388608,
+    "sha256": "97c7d9121578bac7c4a1c9a9faf21d7674bd6954a7289691177bb3b20dedb715"
+  }
+}

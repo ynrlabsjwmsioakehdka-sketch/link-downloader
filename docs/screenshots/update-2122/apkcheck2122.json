@@ -1,0 +1,27 @@
+{
+  "version": "2.12.2",
+  "python": "3.13.2",
+  "core": "2026.12.06",
+  "ejs": "0.9.0",
+  "adapters": [
+    "douyin",
+    "bilibili",
+    "xiaohongshu",
+    "doubao",
+    "wechat",
+    "channels"
+  ],
+  "history": "ok",
+  "saved_for_parse": "ok",
+  "zip_slice": "ok",
+  "online": {
+    "previous": "2.12.1",
+    "name": "WanxiangDownloader-2.12.2-android.apk",
+    "digest": "3b987981bd556ef26ea8a39b8191456709900dd9594dc5af306872835d801f16",
+    "same_version_suppressed": true
+  },
+  "desktop_imports": 0,
+  "code_matches": 51,
+  "sha256": "3b987981bd556ef26ea8a39b8191456709900dd9594dc5af306872835d801f16",
+  "bytes": 62263389
+}

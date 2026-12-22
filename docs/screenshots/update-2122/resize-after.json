@@ -1,0 +1,70 @@
+[
+  {
+    "count": 3,
+    "window": [
+      988,
+      670
+    ],
+    "grid": [
+      670,
+      504
+    ],
+    "cell": [
+      329,
+      251
+    ],
+    "idle_resizes": 0,
+    "idle_paints": 0
+  },
+  {
+    "count": 4,
+    "window": [
+      994,
+      673
+    ],
+    "grid": [
+      676,
+      507
+    ],
+    "cell": [
+      332,
+      252
+    ],
+    "idle_resizes": 0,
+    "idle_paints": 0
+  },
+  {
+    "count": 9,
+    "window": [
+      1418,
+      824
+    ],
+    "grid": [
+      1100,
+      658
+    ],
+    "cell": [
+      272,
+      219
+    ],
+    "idle_resizes": 0,
+    "idle_paints": 0
+  },
+  {
+    "count": 1,
+    "window": [
+      980,
+      686
+    ],
+    "grid": [
+      662,
+      520
+    ],
+    "cell": [
+      325,
+      248
+    ],
+    "idle_resizes": 0,
+    "idle_paints": 0
+  }
+]

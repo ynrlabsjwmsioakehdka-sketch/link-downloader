@@ -1,0 +1,4 @@
+9bb52f1df1fde8f94b5ae2f1b2c3ff5a33c482e25289bbcb5b3dc5786ac3f118  WanxiangDownloader-2.12.2-windows-setup.exe
+0baadc0c3423fe4d13024dd023a0316c186cb1648588d11148a041678c16cd90  WanxiangDownloader-2.12.2-windows.zip
+3b987981bd556ef26ea8a39b8191456709900dd9594dc5af306872835d801f16  WanxiangDownloader-2.12.2-android.apk
+8bb196aa4732c9957505e1ac9eb2796250b7b44a1b847423dcd43f2f8d9313a5  WanxiangDownloader-2.12.2-extension.zip
